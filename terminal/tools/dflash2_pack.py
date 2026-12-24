@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Pack the incoai DFlash2 drafter for Qwen3.8-Flash-Next (safetensors) into the engine's runtime file.
+"""Pack a DFlash2 drafter (safetensors or GGUF) into the engine's DF2P v1 runtime file.
 
-    python tools/dflash2_pack.py model.safetensors config.json out.pack [--q4_0] [--q4_0-selector]
+    python tools/dflash2_pack.py model.safetensors config.json out.pack [--q8_0 | --q4_0] [--q4_0-selector]
+    python tools/dflash2_pack.py --from-gguf in.gguf out.pack [--q8_0 | --hybrid | --q4_0] [--q4_0-selector] [--taps 19,23,27,31,35]
     python tools/dflash2_pack.py --convert-selector in.pack out.pack      (a finished Q4_0 pack: its bf16 selector codebooks become Q4_0, nothing else changes)
 
 Format (little endian): "DF2P", u32 version (1), u32 index_len, a text index (padded with spaces so the data starts on a 4096 multiple), then
@@ -20,8 +21,9 @@ if sys.platform == "win32":
     sys.modules["_wmi"] = None
 
 import json
+import os
 import struct
-import sys
+from pathlib import Path
 
 import numpy as np
 
@@ -163,31 +165,7 @@ def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False):
         "mask_token": dc["mask_token_id"], "rank": dc["selector_rank"], "top_k": dc["selector_top_k"], "taps": dc["target_layer_ids"],
         "vocab": cfg["vocab_size"], "source": src_label,
     }
-    # offsets: relative to the end of the (padded) index; 256-byte aligned
-    off = 0
-    for t in tensors:
-        off = (off + 255) & ~255
-        t["offset"] = off
-        off += t["bytes"]
-    lines = []
-    for k, v in meta.items():
-        if k == "taps":
-            v = ",".join(str(x) for x in v)
-        lines.append("cfg %s %s" % (k, str(v).replace(" ", "_")))
-    for t in tensors:
-        sh = t["shape"] + [1] * (2 - len(t["shape"])) if len(t["shape"]) < 2 else t["shape"]
-        lines.append("t %s %s %d %d %d %d" % (t["name"], t["dtype"], int(np.prod(sh[:-1])), sh[-1], t["offset"], t["bytes"]))
-    lines.append("end")
-    js = ("\n".join(lines) + "\n").encode()
-    js += b" " * ((-(len(js) + 12)) % 4096)
-    with open(out_path, "wb") as o:
-        o.write(b"DF2P" + struct.pack("<II", 1, len(js)) + js)
-        base = o.tell()
-        for t, b in zip(tensors, blobs):
-            o.seek(base + t["offset"])
-            o.write(b)
-    say("wrote %s: %d tensors, %.1f MB" % (out_path, len(tensors), (base + off) / 1e6))
-    return base + off
+    return _write_df2p(out_path, meta, tensors, blobs, say=say)
 
 
 def convert_selector_q4(src_path, dst_path, say=print, rows_per_step=16384):
@@ -264,15 +242,282 @@ def convert_selector_q4(src_path, dst_path, say=print, rows_per_step=16384):
     return new_base + off
 
 
+def _write_df2p(out_path, meta, tensors, blobs, say=print):
+    # offsets: relative to the end of the (padded) index; 256-byte aligned
+    off = 0
+    for t in tensors:
+        off = (off + 255) & ~255
+        t["offset"] = off
+        off += t["bytes"]
+    lines = []
+    for k, v in meta.items():
+        if k == "taps":
+            v = ",".join(str(x) for x in v)
+        lines.append("cfg %s %s" % (k, str(v).replace(" ", "_")))
+    for t in tensors:
+        sh = t["shape"] + [1] * (2 - len(t["shape"])) if len(t["shape"]) < 2 else t["shape"]
+        lines.append("t %s %s %d %d %d %d" % (t["name"], t["dtype"], int(np.prod(sh[:-1])), sh[-1], t["offset"], t["bytes"]))
+    lines.append("end")
+    js = ("\n".join(lines) + "\n").encode()
+    js += b" " * ((-(len(js) + 12)) % 4096)
+    with open(out_path, "wb") as o:
+        o.write(b"DF2P" + struct.pack("<II", 1, len(js)) + js)
+        base = o.tell()
+        for t, b in zip(tensors, blobs):
+            o.seek(base + t["offset"])
+            o.write(b)
+    say("wrote %s: %d tensors, %.1f MB" % (out_path, len(tensors), (base + off) / 1e6))
+    return base + off
+
+
+def _f32_to_bf16_bytes(w):
+    """Round-to-nearest-even float32 ndarray -> bf16 uint16 bytes."""
+    u = np.ascontiguousarray(w, dtype=np.float32).view(np.uint32)
+    rounding = np.uint32(0x7FFF) + ((u >> np.uint32(16)) & np.uint32(1))
+    return ((u + rounding) >> np.uint32(16)).astype(np.uint16).tobytes()
+
+
+def pack_from_gguf(gguf_path, out_path, say=print, mode="q8_0", q4_selector=False, taps_override=None, rows_per_step=16384):
+    """Convert a llama.cpp-format DFlash2 GGUF (e.g. agentionai/Qwen4-35B-A3B-DFlash2-GGUF) into DF2P v1.
+
+    mode:
+      - "q8_0"   : all weight matrices as q8_0 (verbatim for GGUF Q8_0; lossless dequant->q8_0 for Q4_K/F16/BF16/F32)
+      - "hybrid" : keep GGUF Q8_0 matrices verbatim as q8_0; quantize sub-8-bit GGUF matrices (e.g. Q4_K MLP) to q4_0
+      - "q4_0"   : all weight matrices quantized to q4_0
+    """
+    if mode not in ("q8_0", "hybrid", "q4_0"):
+        raise ValueError("unknown mode %r (expected q8_0 | hybrid | q4_0)" % (mode,))
+    try:
+        from gguf import GGMLQuantizationType, GGUFReader, dequantize
+    except ImportError:
+        gguf_py = Path(__file__).resolve().parents[2] / "engine/third_party/strata-gguf-py"
+        if gguf_py.is_dir():
+            sys.path.insert(0, str(gguf_py))
+        from gguf import GGMLQuantizationType, GGUFReader, dequantize
+
+    reader = GGUFReader(gguf_path)
+    arch = reader.fields.get("general.architecture")
+    if arch is None or arch.contents() != "dflash":
+        raise ValueError("%s: expected general.architecture == 'dflash', got %r" % (gguf_path, arch.contents() if arch else None))
+
+    def kv(key, default=None):
+        f = reader.fields.get(key)
+        return f.contents() if f is not None else default
+
+    tmap = {t.name: t for t in reader.tensors}
+    used = set()
+
+    def take(gname):
+        if gname not in tmap:
+            raise KeyError("%s: missing expected GGUF tensor %r" % (gguf_path, gname))
+        used.add(gname)
+        return tmap[gname]
+
+    def gshape(t):
+        # GGUF stores dimensions inner-most first (reversed vs numpy/PyTorch [rows, cols]).
+        return tuple(int(x) for x in t.shape[::-1])
+
+    tensors = []
+    blobs = []
+
+    def add(name, dtype, shape, data):
+        tensors.append({"name": name, "dtype": dtype, "shape": list(shape), "bytes": len(data)})
+        blobs.append(data)
+
+    def mat(gname, df_name):
+        t = take(gname)
+        sh = gshape(t)
+        assert len(sh) == 2, "%s: expected 2D matrix, got %s" % (gname, sh)
+        rows, cols = sh
+        src_q8 = t.tensor_type == GGMLQuantizationType.Q8_0
+        src_q4 = t.tensor_type == GGMLQuantizationType.Q4_0
+        want_q4 = (mode == "q4_0") or (mode == "hybrid" and not src_q8)
+        if not want_q4:
+            if src_q8:
+                raw = np.ascontiguousarray(t.data, dtype=np.uint8)
+                expected = rows * (cols // 32) * 34
+                assert raw.nbytes == expected, "%s: Q8_0 size mismatch (%d != %d)" % (gname, raw.nbytes, expected)
+                add(df_name, "q8_0", sh, raw.tobytes())
+            else:
+                w = np.ascontiguousarray(dequantize(t.data, t.tensor_type), dtype=np.float32).reshape(sh)
+                add(df_name, "q8_0", sh, quant_q8_0(w))
+        else:
+            if src_q4:
+                raw = np.ascontiguousarray(t.data, dtype=np.uint8)
+                expected = rows * (cols // 32) * 18
+                assert raw.nbytes == expected, "%s: Q4_0 size mismatch (%d != %d)" % (gname, raw.nbytes, expected)
+                add(df_name, "q4_0", sh, raw.tobytes())
+            else:
+                w = np.ascontiguousarray(dequantize(t.data, t.tensor_type), dtype=np.float32).reshape(sh)
+                add(df_name, "q4_0", sh, quant_q4_0(w))
+
+    def vec(gname, df_name):
+        t = take(gname)
+        sh = gshape(t)
+        w = np.ascontiguousarray(dequantize(t.data, t.tensor_type), dtype=np.float32).reshape(sh)
+        add(df_name, "f32", sh, w.tobytes())
+
+    L = int(kv("dflash.block_count"))
+    mat("fc.weight", "fc.weight")
+    vec("enc.output_norm.weight", "hidden_norm.weight")
+    vec("output_norm.weight", "norm.weight")
+
+    layer_mats = (
+        ("attn_q.weight", "self_attn.q_proj.weight"),
+        ("attn_k.weight", "self_attn.k_proj.weight"),
+        ("attn_v.weight", "self_attn.v_proj.weight"),
+        ("attn_output.weight", "self_attn.o_proj.weight"),
+        ("ffn_gate.weight", "mlp.gate_proj.weight"),
+        ("ffn_up.weight", "mlp.up_proj.weight"),
+        ("ffn_down.weight", "mlp.down_proj.weight"),
+        ("attn_conv_proj.weight", "attention_conv.kernel_projection.weight"),
+        ("ffn_conv_proj.weight", "mlp_conv.kernel_projection.weight"),
+    )
+    layer_vecs = (
+        ("attn_norm.weight", "input_layernorm.weight"),
+        ("ffn_norm.weight", "post_attention_layernorm.weight"),
+        ("attn_q_norm.weight", "self_attn.q_norm.weight"),
+        ("attn_k_norm.weight", "self_attn.k_norm.weight"),
+        ("attn_conv_base", "attention_conv.base_kernel"),
+        ("ffn_conv_base", "mlp_conv.base_kernel"),
+    )
+    for l in range(L):
+        gp = "blk.%d." % l
+        dp = "layers.%d." % l
+        for g_suf, d_suf in layer_mats:
+            mat(gp + g_suf, dp + d_suf)
+        for g_suf, d_suf in layer_vecs:
+            vec(gp + g_suf, dp + d_suf)
+
+    # Verify fused df2_gemm launches (q/k/v and gate/up) have homogeneous weight dtypes.
+    dt_by_name = {t["name"]: t["dtype"] for t in tensors}
+    for l in range(L):
+        dp = "layers.%d." % l
+        qkv = {dt_by_name[dp + "self_attn." + x + "_proj.weight"] for x in ("q", "k", "v")}
+        gu = {dt_by_name[dp + "mlp." + x + "_proj.weight"] for x in ("gate", "up")}
+        if len(qkv) != 1 or len(gu) != 1:
+            raise ValueError("layer %d has mixed dtypes in a fused df2_gemm launch (qkv=%s, gu=%s); use --q8_0 or --q4_0" % (l, qkv, gu))
+
+    mat("selector_hidden.weight", "candidate_selector.hidden_projection.weight")
+    for gname, df_name in (
+        ("selector_predecessor.weight", "candidate_selector.predecessor_codebook"),
+        ("selector_successor.weight", "candidate_selector.successor_codebook"),
+    ):
+        t = take(gname)
+        sh = gshape(t)
+        rows, cols = sh
+        chunks = []
+        if q4_selector and t.tensor_type == GGMLQuantizationType.Q4_0:
+            raw = np.ascontiguousarray(t.data, dtype=np.uint8)
+            expected = rows * (cols // 32) * 18
+            assert raw.nbytes == expected, "%s: Q4_0 codebook size mismatch (%d != %d)" % (gname, raw.nbytes, expected)
+            add(df_name, "q4_0", sh, raw.tobytes())
+        else:
+            for r0 in range(0, rows, rows_per_step):
+                r1 = min(rows, r0 + rows_per_step)
+                w = np.ascontiguousarray(dequantize(t.data[r0:r1], t.tensor_type), dtype=np.float32).reshape(r1 - r0, cols)
+                chunks.append(quant_q4_0(w) if q4_selector else _f32_to_bf16_bytes(w))
+            add(df_name, "q4_0" if q4_selector else "bf16", sh, b"".join(chunks))
+
+    unused = sorted(set(tmap) - used)
+    if unused:
+        raise ValueError("%s: unmapped GGUF tensors: %s" % (gguf_path, unused))
+
+    raw_taps = [int(x) for x in kv("dflash.target_layers")]
+    if taps_override is not None:
+        taps = [int(x) for x in taps_override]
+    else:
+        # llama.cpp stores 1-based dflash.target_layers (HF target_layer_ids + 1); DF2P expects 0-based layer ids.
+        taps = [x - 1 for x in raw_taps]
+        say("mapped GGUF 1-based dflash.target_layers %s -> DF2P 0-based taps %s" % (raw_taps, taps))
+
+    rope_theta = kv("dflash.rope.freq_base")
+    rope_theta = int(rope_theta) if float(rope_theta).is_integer() else float(rope_theta)
+    eps = float("%.6g" % float(kv("dflash.attention.layer_norm_rms_epsilon")))
+    tokens = kv("tokenizer.ggml.tokens")
+    vocab = len(tokens) if tokens is not None else int(gshape(tmap["selector_predecessor.weight"])[0])
+    org = kv("general.organization") or kv("general.author") or "gguf"
+    name = kv("general.name") or os.path.basename(gguf_path)
+    src_label = "%s/%s" % (str(org).strip(), str(name).strip())
+
+    meta = {
+        "hidden": int(kv("dflash.embedding_length")),
+        "layers": L,
+        "heads": int(kv("dflash.attention.head_count")),
+        "kv_heads": int(kv("dflash.attention.head_count_kv")),
+        "head_dim": int(kv("dflash.attention.key_length")),
+        "inter": int(kv("dflash.feed_forward_length")),
+        "window": int(kv("dflash.attention.sliding_window")),
+        "rope_theta": rope_theta,
+        "eps": eps,
+        "block": int(kv("dflash.block_size")),
+        "conv_group": int(kv("dflash.conv_group_size")),
+        "conv_kernel": int(kv("dflash.conv_kernel_size")),
+        "mask_token": int(kv("tokenizer.ggml.mask_token_id")),
+        "rank": int(kv("dflash.selector_rank")),
+        "top_k": int(kv("dflash.selector_top_k")),
+        "taps": taps,
+        "vocab": vocab,
+        "source": src_label,
+    }
+    mat_counts = {}
+    for t in tensors:
+        mat_counts[t["dtype"]] = mat_counts.get(t["dtype"], 0) + 1
+    say("GGUF pack mode=%s selector=%s dtypes=%s" % (mode, "q4_0" if q4_selector else "bf16", mat_counts))
+    return _write_df2p(out_path, meta, tensors, blobs, say=say)
+
+
 def main():
-    if len(sys.argv) == 4 and sys.argv[1] == "--convert-selector":
-        convert_selector_q4(sys.argv[2], sys.argv[3])
+    argv = sys.argv[1:]
+    if len(argv) == 3 and argv[0] == "--convert-selector":
+        convert_selector_q4(argv[1], argv[2])
         return
-    flags = ("--q4_0", "--q4_0-selector")
-    args = [a for a in sys.argv[1:] if a not in flags]
+    if "--from-gguf" in argv:
+        rest = []
+        mode = "q8_0"
+        q4_selector = False
+        taps_override = None
+        i = 0
+        while i < len(argv):
+            a = argv[i]
+            if a == "--from-gguf":
+                i += 1
+            elif a == "--q8_0":
+                mode = "q8_0"
+                i += 1
+            elif a == "--hybrid":
+                mode = "hybrid"
+                i += 1
+            elif a == "--q4_0":
+                mode = "q4_0"
+                i += 1
+            elif a == "--q4_0-selector":
+                q4_selector = True
+                i += 1
+            elif a == "--taps":
+                if i + 1 >= len(argv):
+                    sys.exit("error: --taps requires a comma-separated list of layer ids")
+                taps_override = [int(x) for x in argv[i + 1].split(",") if x.strip()]
+                i += 2
+            elif a.startswith("--"):
+                sys.exit("error: unknown flag %r\n\n%s" % (a, __doc__))
+            else:
+                rest.append(a)
+                i += 1
+        if len(rest) != 2:
+            sys.exit(__doc__)
+        pack_from_gguf(rest[0], rest[1], mode=mode, q4_selector=q4_selector, taps_override=taps_override)
+        return
+    flags = ("--q8_0", "--q4_0", "--q4_0-selector")
+    args = [a for a in argv if a not in flags]
     if len(args) < 3:
         sys.exit(__doc__)
-    pack(*args[:3], q4="--q4_0" in sys.argv[1:] or "--q4_0-selector" in sys.argv[1:], q4_selector="--q4_0-selector" in sys.argv[1:])
+    q4_sel = "--q4_0-selector" in argv
+    if "--q8_0" in argv:
+        q4 = False
+    else:
+        q4 = "--q4_0" in argv or q4_sel
+    pack(*args[:3], q4=q4, q4_selector=q4_sel)
 
 
 if __name__ == "__main__":

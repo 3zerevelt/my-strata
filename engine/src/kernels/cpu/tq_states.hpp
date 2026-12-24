@@ -79,6 +79,21 @@ inline void tq_states_tqp(const uint8_t* qs, uint32_t* st) {
 #endif
     for (int t = 0; t < 64; ++t) st[t] = tq_state_tqp<KB>(qs, t);
 }
+/// Circular 64-bit wrap window for TQP5/6/7 (bytes [NB-4..NB-1] | [0..3]) + single-load state extraction.
+template <int KB>
+inline uint64_t tq_wrap_tqp(const uint8_t* qs) {
+    constexpr int NB = 8 * KB;
+    return (uint64_t) tq_ld32(qs + NB - 4) | ((uint64_t) tq_ld32(qs) << 32);
+}
+template <int KB>
+inline uint32_t tq_state_tqp_w(const uint8_t* qs, uint64_t wrap, int t) {
+    constexpr int NB = 8 * KB;
+    const uint32_t off = (uint32_t) (63 - t) * (uint32_t) KB;
+    const uint32_t b = off >> 3;
+    const uint32_t v = (b + 4u <= (uint32_t) NB) ? (tq_ld32(qs + b) >> (off & 7u))
+                                                 : (uint32_t) (wrap >> (off - 8u * (NB - 4u)));
+    return v & kTqStateMask;
+}
 // All 64 states, the form of PR #5873 (STRATA_TQP_AVX2_FAST=1, AVX2 rows only): the stream copied once with its first 4 bytes
 // appended, so every state is one 32-bit read, a shift and a mask.  The same bits as tq_state_tqp.
 template <int KB>

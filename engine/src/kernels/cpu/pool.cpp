@@ -1493,10 +1493,17 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
 void ExpertPool::dep_task(int i) {
     const NativeFmt& f = *nfmt_;
     const int ngu = dep_nb_ * dep_k_gu_;
+    auto split4 = [](int rows, int part, int k) -> int {
+        if (part <= 0) return 0;
+        if (part >= k) return rows;
+        int r = (int) ((int64_t) rows * part / k);
+        if ((rows & 3) == 0) r = (r + 2) & ~3;
+        return r;
+    };
     if (i < ngu) {
         const int e = i / dep_k_gu_, p = i % dep_k_gu_;
         const int h = (int) f.n_ff;
-        const int r0 = (int) ((int64_t) h * p / dep_k_gu_), r1 = (int) ((int64_t) h * (p + 1) / dep_k_gu_);
+        const int r0 = split4(h, p, dep_k_gu_), r1 = split4(h, p + 1, dep_k_gu_);
         SplitBufMulti& sb = split_multi_[(size_t) e];
         const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
         float* ff[MAXT];
@@ -1505,23 +1512,22 @@ void ExpertPool::dep_task(int i) {
             native_gu_rows_invariant(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
         else
             native_gu_rows(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
-        dep_[(size_t) e].gu_left.fetch_sub(1, std::memory_order_release);   // the rows above are visible to whoever sees the count reach 0
+        // #10404: the thread completing this expert's last gate/up task quantizes sb.ff -> sb.hq immediately while
+        // sb.ff is still warm in cache, overlapping quantization with other experts' gate/up tasks and eliminating
+        // the multi-thread CAS/spin stall on down-task entry.
+        if (dep_[(size_t) e].gu_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            for (int t = 0; t < mjobs_[e].nt; ++t) native_quant_h(f, sb.ff[t], sb.hq[t]);
+            dep_[(size_t) e].quant.store(2, std::memory_order_release);
+        }
         return;
     }
     const int j = i - ngu;
     const int e = j / dep_k_dn_, p = j % dep_k_dn_;
     DepExpert& d = dep_[(size_t) e];
-    while (d.gu_left.load(std::memory_order_acquire) > 0) strata_cpu_pause();   // this expert's gate/up tasks all claimed earlier: one of them is running
-    int expect = 0;
     SplitBufMulti& sb = split_multi_[(size_t) e];
-    if (d.quant.compare_exchange_strong(expect, 1, std::memory_order_acquire)) {
-        for (int t = 0; t < mjobs_[e].nt; ++t) native_quant_h(f, sb.ff[t], sb.hq[t]);
-        d.quant.store(2, std::memory_order_release);
-    } else {
-        while (d.quant.load(std::memory_order_acquire) != 2) strata_cpu_pause();
-    }
+    while (d.quant.load(std::memory_order_acquire) != 2) strata_cpu_pause();   // final gate/up task quantizes and releases quant=2
     const int h = (int) f.n_embd;
-    const int r0 = (int) ((int64_t) h * p / dep_k_dn_), r1 = (int) ((int64_t) h * (p + 1) / dep_k_dn_);
+    const int r0 = split4(h, p, dep_k_dn_), r1 = split4(h, p + 1, dep_k_dn_);
     const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
     const void* hq[MAXT];
     for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];

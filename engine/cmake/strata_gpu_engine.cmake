@@ -102,8 +102,6 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/rdna_gr.cu
                           src/kernels/cuda/rdna_mmvq.cu
                           src/kernels/cuda/megakernel_gdn.cu
-                          src/kernels/cuda/vhead_bitplane.cu
-                          src/kernels/cuda/dense_i8_tc.cu
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
@@ -122,10 +120,6 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     endif()
   endif()
   target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact)
-  if(STRATA_WITH_LOOP_BUILD)   # the looped-core adapter (q4_lite only): its kernels and cuBLAS
-    target_sources(strata_kernels PRIVATE src/kernels/cuda/loop_adapter.cu)
-    target_link_libraries(strata_kernels PUBLIC ${_strata_gpu_blas_target})
-  endif()
   # Exact gfx1100 prompt scorer (PR1825 method port): optional standalone test,
   # also available where the published source omits tests/.
   option(STRATA_PARITY_GFX1100_QSA_SCORES "Build the exact gfx1100 QSA score/ID check" OFF)
@@ -510,14 +504,6 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_executable(tune_hipblaslt ../terminal/tools/hip/tune_hipblaslt.cpp)
     target_link_libraries(tune_hipblaslt PRIVATE hip::host roc::hipblas roc::hipblaslt)
   endif()
-  if(STRATA_ENABLE_HIP AND STRATA_ROCBLAS_AVAILABLE)
-    # the prompt path's rocBLAS solution table (STRATA_ROCBLAS_TUNING; tools/hip/tune_rocblas makes one)
-    target_compile_definitions(strata_prefill PRIVATE STRATA_ROCBLAS_AVAILABLE=1)
-    target_link_libraries(strata_prefill PRIVATE roc::rocblas)
-
-    add_executable(tune_rocblas ../terminal/tools/hip/tune_rocblas.cpp)
-    target_link_libraries(tune_rocblas PRIVATE hip::host roc::rocblas)
-  endif()
 
   # the prompt path's K/V append under KV streaming, both ways (the kernel's own stores to the host copy against the
   # staging pool's DMA, core/kv_host_dma.hpp): host copies, a read-back on another stream and the VRAM slots byte-equal
@@ -563,46 +549,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(dflash2_attn_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
 
   add_executable(strata src/program/generate.cpp)
-  strata_utf8_manifest(strata)
-  if(MSVC)
-    # Match Linux's 8 MiB default thread stack so wide-window builds never approach the 1 MiB MSVC default.
-    target_link_options(strata PRIVATE "LINKER:/STACK:8388608")
+  if(STRATA_GEOMETRY STREQUAL "q4_lite")
+    set_target_properties(strata PROPERTIES OUTPUT_NAME "strata-qwen4")
+  else()
+    set_target_properties(strata PROPERTIES OUTPUT_NAME "strata-flash-next")
   endif()
   target_include_directories(strata PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(strata PRIVATE strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
-  if(WIN32 AND STRATA_ENABLE_HIP)
-    # 0.2.1.2: the ROCm math libraries live in <package>\rocm\bin, which is on PATH only when the launcher starts the engine; load them on first
-    # use (main() adds that folder to the DLL search first) so `strata.exe --version` works from the package folder.  amdhip64_7.dll and the
-    # C++ runtime sit beside the exe (tools/hip/package_windows.py) and stay normal imports.
-    target_link_libraries(strata PRIVATE delayimp)
-    target_link_options(strata PRIVATE "LINKER:/DELAYLOAD:hipblas.dll" "LINKER:/DELAYLOAD:libhipblaslt.dll" "LINKER:/DELAYLOAD:rocblas.dll")
-  endif()
-
-  # NEW-MODELS-PLAN.md T1: Qwen3.6-35B-A3B's reference path (one GPU, the model resident, plain kernels), checked
-  # against llama.cpp by tools/qwen35/; the engine itself does not run the family yet
-  add_executable(strata-q36ref src/qwen35/q36ref.cu)
-  target_include_directories(strata-q36ref PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
-  target_link_libraries(strata-q36ref PRIVATE strata_kernels strata_warnings ${_strata_gpu_runtime_target})
-  # the engine path for the same family (serve protocol, prompt chunks, decode graph): src/qwen35/q36_engine.cu, a
-  # library that `strata` switches to for a qwen35moe model (the family switch at the top of its main) and that
-  # strata-q36 wraps on its own.  Not on gfx906 (#3172, #3271): it calls cuBLAS entry points the wave64 compat layer does
-  # not map (cublasSgemm, cublasGemmStridedBatchedEx) and its kernels assume 32-lane warps; main() guards every use with
-  # STRATA_HAVE_QWEN35, so a gfx906 build links and runs the Qwen3.8 family, and `strata --families` says so
-  if(NOT STRATA_HIP_GFX906)
-  add_library(strata_qwen35 STATIC src/qwen35/q36_engine.cu)
-  target_include_directories(strata_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_strata_gpu_include_directories})
-  target_link_libraries(strata_qwen35 PRIVATE strata_prefill strata_kernels strata_warnings ${_strata_gpu_runtime_target})
-  if(STRATA_NATIVE_EXPERTS)
-    # the hybrid mode (experts that do not all fit in VRAM): the CPU expert pool on ggml-cpu's arithmetic
-    target_link_libraries(strata_qwen35 PRIVATE strata_kernels_cpu)
-    target_compile_definitions(strata_qwen35 PRIVATE STRATA_Q36_CPU_POOL=1)
-  endif()
-  add_executable(strata-q36 src/qwen35/q36_main.cpp)
-  strata_utf8_manifest(strata-q36)
-  target_link_libraries(strata-q36 PRIVATE strata_qwen35 ${_strata_gpu_runtime_target})
-  target_link_libraries(strata PRIVATE strata_qwen35)
-  target_compile_definitions(strata PRIVATE STRATA_HAVE_QWEN35=1)
-  endif()
 
   if(STRATA_ENABLE_HIP)
     enable_testing()
@@ -615,6 +568,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(hip_gemm_f16_io_parity PRIVATE strata_prefill strata_hip_runtime)
     add_test(NAME hip_gemm_f16_io_parity COMMAND hip_gemm_f16_io_parity)
     list(APPEND _strata_hip_tests hip_gemm_f16_io_parity)
+    # the gfx11 DPP xor shuffle of hip_compat/intrinsics.hpp (cmake -DSTRATA_HIP_DPP_SHFL=ON) against __shfl_xor, bit for bit;
+    # it calls the DPP form directly, so it checks it in a default build too
+    set_source_files_properties(tests/hip/dpp_shfl_parity.cpp PROPERTIES LANGUAGE HIP)
+    add_executable(hip_dpp_shfl_parity tests/hip/dpp_shfl_parity.cpp)
+    target_link_libraries(hip_dpp_shfl_parity PRIVATE strata_hip_runtime)
+    add_test(NAME hip_dpp_shfl_parity COMMAND hip_dpp_shfl_parity)
+    set_tests_properties(hip_dpp_shfl_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     add_executable(hip_q2_zero tests/hip/q2_zero.cpp)
     target_link_libraries(hip_q2_zero PRIVATE strata_kernels strata_hip_runtime)
     add_test(NAME hip_q2_zero COMMAND hip_q2_zero)
@@ -737,26 +697,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       set_tests_properties(hip_prefill_hipblaslt_gemm PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
       list(APPEND _strata_hip_tests hip_prefill_hipblaslt_gemm)
     endif()
-    if(STRATA_ROCBLAS_AVAILABLE)
-      # the rocBLAS solution table of the FP16-out prompt GEMMs (gfx103x): opt-in, skips without STRATA_ROCBLAS_TUNING
-      add_executable(hip_prefill_rocblas_gemm tests/hip/prefill_rocblas_gemm.cpp)
-      target_include_directories(hip_prefill_rocblas_gemm PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/prefill")
-      target_link_libraries(hip_prefill_rocblas_gemm PRIVATE strata_prefill strata_hip_runtime roc::rocblas roc::hipblas)
-      add_test(NAME hip_prefill_rocblas_gemm COMMAND hip_prefill_rocblas_gemm)
-      set_tests_properties(hip_prefill_rocblas_gemm PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
-      list(APPEND _strata_hip_tests hip_prefill_rocblas_gemm)
-    endif()
-    if(_strata_hip_tests)
-      set_tests_properties(${_strata_hip_tests} PROPERTIES TIMEOUT 60)
-    endif()
-    if(TARGET hip_prefill_native_batch)
-      set_tests_properties(hip_prefill_native_batch PROPERTIES TIMEOUT 120)
-    endif()
     if(TARGET hip_prefill_hipblaslt_gemm)
       set_tests_properties(hip_prefill_hipblaslt_gemm PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
-    endif()
-    if(TARGET hip_prefill_rocblas_gemm)
-      set_tests_properties(hip_prefill_rocblas_gemm PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
     endif()
   endif()
 
@@ -831,7 +773,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       set_tests_properties(mmvq_multi_parity_cuda_layout PROPERTIES ENVIRONMENT "STRATA_MMVQ_WAVE=0")
     endif()
   endif()
-  if(STRATA_ENABLE_CUDA)
+  if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # fork F4: the 2-4 column dense projections from the interleaved q8_1 copy, bitwise vs native_mmvq (GPU, synthetic)
     add_executable(mmvq_il_parity src/kernels/mmvq_il_parity.cpp)
     target_include_directories(mmvq_il_parity PRIVATE ${_strata_gpu_include_directories})
@@ -844,6 +786,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     # native_mmvq for every type, shape, T and rows choice
     add_test(NAME mmvq_il_parity_pf COMMAND mmvq_il_parity --pf 0,2,3,4,5,6)
     set_tests_properties(mmvq_il_parity_pf PROPERTIES TIMEOUT 900)
+  endif()
+  if(STRATA_ENABLE_CUDA)
     # the wide dequant kernels (a thread per 8 values; sm_61's default), bitwise vs the per-group ones (GPU, synthetic,
     # no model; --bench adds old/new timings)
     add_executable(dequant_wide_parity src/kernels/dequant_wide_parity.cpp)
@@ -1057,6 +1001,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(gr_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(gr_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME gr_parity COMMAND gr_parity --selftest)
+  # X19 STRATA_GR_DOWN_PF: the staged down projection with 2 / 3 tiles of weights in flight (the launches of 1..6 tokens),
+  # against the single-token reads bit for bit
+  add_test(NAME gr_parity_down_pf2 COMMAND gr_parity --selftest)
+  set_tests_properties(gr_parity_down_pf2 PROPERTIES ENVIRONMENT "STRATA_HC_SPLIT=2;STRATA_GR_DOWN_PF=2")
+  add_test(NAME gr_parity_down_pf3 COMMAND gr_parity --selftest)
+  set_tests_properties(gr_parity_down_pf3 PROPERTIES ENVIRONMENT "STRATA_HC_SPLIT=2;STRATA_GR_DOWN_PF=3")
 
   add_executable(gdn_parity src/kernels/gdn_parity.cpp)
   target_include_directories(gdn_parity PRIVATE ${_strata_gpu_include_directories})
@@ -1395,11 +1345,6 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(auto_cache_test src/core/auto_cache_test.cpp)
   target_include_directories(auto_cache_test PRIVATE include)
   add_test(NAME auto_cache_test COMMAND auto_cache_test)
-
-  # 0.2.7 (#3911): the qwen35 host sampler's penalties on a short (draft-vocab) logit row; header-only, CPU
-  add_executable(qwen35_sampling_test src/qwen35/sampling_test.cpp)
-  target_include_directories(qwen35_sampling_test PRIVATE include)
-  add_test(NAME qwen35_sampling_test COMMAND qwen35_sampling_test)
 
   # The GPU test runs ON THE TARGET PC. `--selftest` allocates
   # and writes real VRAM, so a machine without a device fails this test rather than skipping it silently -

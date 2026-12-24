@@ -461,6 +461,138 @@ void unit_tests() {
                   "JSON continuation prompt ending with '\"content\": \"' triggers JsonShadow immediately on first \\n");
         }
     }
+    // #10043: Sparse vs dense reset parity across v2=true/false, sparse (<12.5%) vs dense (>=12.5%) fallback,
+    // duplicate-trigram churn, and overlapping histories.
+    {
+        const bool saved_v2 = SuffixDrafter::v2_default();
+        auto check_parity = [](SuffixDrafter& reused, const std::vector<int32_t>& seq, size_t cap, const char* label) {
+            SuffixDrafter fresh(3, 32, cap);
+            reused.append(seq.data(), seq.size());
+            fresh.append(seq.data(), seq.size());
+            int32_t out_r[32] = {}, out_f[32] = {};
+            const int kr = reused.propose(16, out_r);
+            const int kf = fresh.propose(16, out_f);
+            bool same = (kr == kf && reused.last_match() == fresh.last_match() && reused.last_source() == fresh.last_source());
+            for (int i = 0; same && i < kr; ++i) {
+                if (out_r[i] != out_f[i]) same = false;
+            }
+            check(same, label);
+        };
+
+        for (bool v2_mode : {true, false}) {
+            SuffixDrafter::set_v2_default(v2_mode);
+
+            // (a) Sparse rounds (<12.5% load on 4096-token / 8192-slot tables) + stale-slot leak check
+            SuffixDrafter sparse(3, 32, 4096);
+            for (int r = 0; r < 4; ++r) {
+                std::vector<int32_t> seq;
+                const int32_t base = 1000 + r * 500;
+                for (int i = 0; i < 200; ++i) seq.push_back(base + i);
+                for (int i = 20; i < 28; ++i) seq.push_back(base + i);
+                check_parity(sparse, seq, 4096, v2_mode ? "sparse reset parity (v2=true)" : "sparse reset parity (v2=false)");
+                sparse.reset();
+                check(sparse.occupied_slots() == 0,
+                      v2_mode ? "sparse reset leaves 0 occupied slots (v2=true)" : "sparse reset leaves 0 occupied slots (v2=false)");
+                std::vector<int32_t> probe(seq.begin() + 20, seq.begin() + 28);
+                sparse.append(probe.data(), probe.size());
+                int32_t out[16] = {};
+                check(sparse.propose(16, out) == 0,
+                      v2_mode ? "sparse reset leaks no stale slots (v2=true)" : "sparse reset leaks no stale slots (v2=false)");
+                sparse.reset();
+                check(sparse.occupied_slots() == 0,
+                      v2_mode ? "post-probe sparse reset leaves 0 occupied slots (v2=true)" : "post-probe sparse reset leaves 0 occupied slots (v2=false)");
+            }
+
+            // (b) Dense fallback (>=12.5% load on 512-token / 1024-slot tables) then return to sparse
+            SuffixDrafter dense(3, 32, 512);
+            std::vector<int32_t> heavy;
+            heavy.reserve(420);
+            for (int i = 0; i < 400; ++i) heavy.push_back(5000 + i);
+            for (int i = 50; i < 58; ++i) heavy.push_back(5000 + i);
+            check_parity(dense, heavy, 512, v2_mode ? "dense round parity (v2=true)" : "dense round parity (v2=false)");
+            dense.reset();
+            check(dense.occupied_slots() == 0,
+                  v2_mode ? "dense reset leaves 0 occupied slots (v2=true)" : "dense reset leaves 0 occupied slots (v2=false)");
+            std::vector<int32_t> heavy_probe(heavy.begin() + 50, heavy.begin() + 58);
+            dense.append(heavy_probe.data(), heavy_probe.size());
+            int32_t out[16] = {};
+            check(dense.propose(16, out) == 0,
+                  v2_mode ? "dense reset leaks no stale slots (v2=true)" : "dense reset leaks no stale slots (v2=false)");
+            dense.reset();
+            check(dense.occupied_slots() == 0,
+                  v2_mode ? "post-probe dense reset leaves 0 occupied slots (v2=true)" : "post-probe dense reset leaves 0 occupied slots (v2=false)");
+            std::vector<int32_t> light;
+            for (int i = 0; i < 60; ++i) light.push_back(9000 + i);
+            for (int i = 10; i < 16; ++i) light.push_back(9000 + i);
+            check_parity(dense, light, 512,
+                         v2_mode ? "sparse round after dense reset parity (v2=true)" : "sparse round after dense reset parity (v2=false)");
+            dense.reset();
+            check(dense.occupied_slots() == 0,
+                  v2_mode ? "sparse-after-dense reset leaves 0 occupied slots (v2=true)" : "sparse-after-dense reset leaves 0 occupied slots (v2=false)");
+
+            // (c) Duplicate-trigram/6-gram churn
+            std::vector<int32_t> churn;
+            for (int rep = 0; rep < 32; ++rep) {
+                for (int t = 0; t < 8; ++t) churn.push_back(7700 + t);
+                churn.push_back(8800 + rep);
+            }
+            for (int t = 0; t < 6; ++t) churn.push_back(7700 + t);
+            check_parity(sparse, churn, 4096, v2_mode ? "duplicate-key churn parity (v2=true)" : "duplicate-key churn parity (v2=false)");
+            sparse.reset();
+            check(sparse.occupied_slots() == 0,
+                  v2_mode ? "churn reset leaves 0 occupied slots (v2=true)" : "churn reset leaves 0 occupied slots (v2=false)");
+            std::vector<int32_t> churn_probe = {7700, 7701, 7702, 7703, 7704, 7705};
+            sparse.append(churn_probe.data(), churn_probe.size());
+            check(sparse.propose(16, out) == 0,
+                  v2_mode ? "duplicate-key churn reset leaks no stale slots (v2=true)" : "duplicate-key churn reset leaks no stale slots (v2=false)");
+            sparse.reset();
+            check(sparse.occupied_slots() == 0,
+                  v2_mode ? "post-churn-probe reset leaves 0 occupied slots (v2=true)" : "post-churn-probe reset leaves 0 occupied slots (v2=false)");
+
+            // (d) Overlapping-history parity
+            {
+                SuffixDrafter ov(3, 32, 4096);
+                std::vector<int32_t> r1;
+                for (int i = 0; i < 40; ++i) r1.push_back(12000 + i);
+                const int32_t g6[6] = {100, 101, 102, 103, 104, 105};
+                r1.insert(r1.end(), g6, g6 + 6);
+                r1.push_back(999);
+                ov.append(r1.data(), r1.size());
+                ov.reset();
+                check(ov.occupied_slots() == 0,
+                      v2_mode ? "overlapping round-1 reset leaves 0 occupied slots (v2=true)"
+                              : "overlapping round-1 reset leaves 0 occupied slots (v2=false)");
+                std::vector<int32_t> r2;
+                for (int i = 0; i < 40; ++i) r2.push_back(15000 + i);
+                const int32_t near_g6[6] = {900, 101, 102, 103, 104, 105};
+                r2.insert(r2.end(), near_g6, near_g6 + 6);
+                r2.push_back(999);
+                for (int rep = 0; rep < SuffixDrafter::WAYS + 2; ++rep) {
+                    r2.push_back(16000 + rep * 4);
+                    r2.push_back(103);
+                    r2.push_back(104);
+                    r2.push_back(105);
+                    r2.push_back(200);
+                }
+                r2.push_back(17000);
+                r2.insert(r2.end(), g6, g6 + 6);
+                SuffixDrafter fresh_ov(3, 32, 4096);
+                ov.append(r2.data(), r2.size());
+                fresh_ov.append(r2.data(), r2.size());
+                int32_t out_o[16] = {}, out_f[16] = {};
+                const int ko = ov.propose(16, out_o);
+                const int kf = fresh_ov.propose(16, out_f);
+                bool same = (ko == kf && ov.last_match() == fresh_ov.last_match() && ov.last_source() == fresh_ov.last_source());
+                for (int j = 0; same && j < ko; ++j) if (out_o[j] != out_f[j]) same = false;
+                check(same, v2_mode ? "overlapping-history propose parity (v2=true)" : "overlapping-history propose parity (v2=false)");
+                ov.reset();
+                check(ov.occupied_slots() == 0,
+                      v2_mode ? "overlapping round-2 reset leaves 0 occupied slots (v2=true)"
+                              : "overlapping round-2 reset leaves 0 occupied slots (v2=false)");
+            }
+        }
+        SuffixDrafter::set_v2_default(saved_v2);
+    }
     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");
 }
 }  // namespace

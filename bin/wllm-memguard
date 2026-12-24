@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# wllm-memguard LOGFILE [MIN_AVAIL_MIB]
+# Watchdog for locked-RAM profiles on white (64 GB DDR4, zero swap).
+# Samples MemAvailable every 2s and SIGKILLs the inference engine if below MIN_AVAIL_MIB.
+set -u
+LOGFILE=${1:?log file}
+FLOOR=${2:-1500}
+ME="${USER:-$(id -un)}"
+# Linux truncates /proc/<pid>/comm to 15 chars: "strata-flash-next" -> "strata-flash-ne"
+PATTERN='strata-flash-ne|strata-flash-next|strata-qwen4|strata-host|strata'
+
+while :; do
+  avail=$(awk '/^MemAvailable/{printf "%d", $2/1024}' /proc/meminfo)
+  if [ "$avail" -lt "$FLOOR" ] && pgrep -u "$ME" -x "$PATTERN" >/dev/null; then
+    echo "$(date '+%F %T') MemAvailable ${avail} MiB < ${FLOOR}: killing engine" >> "$LOGFILE"
+    sync -f "$LOGFILE"
+    pkill -KILL -u "$ME" -x 'strata-flash-ne' 2>/dev/null || true
+    pkill -KILL -u "$ME" -x 'strata-flash-next' 2>/dev/null || true
+    pkill -KILL -u "$ME" -x 'strata-qwen4' 2>/dev/null || true
+    pkill -KILL -u "$ME" -x 'strata-host' 2>/dev/null || true
+    pkill -KILL -u "$ME" -x 'strata' 2>/dev/null || true
+    sleep 5
+  fi
+  sleep 2
+done

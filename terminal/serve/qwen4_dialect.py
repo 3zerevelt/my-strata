@@ -11,7 +11,7 @@ transcripts: every prompt token count equal, 8 turns up to 55,708 tokens):
   * `preserve_thinking` (default true) keeps the reasoning of earlier turns; false keeps only the reasoning on and after the last user turn.
   * Tool calls are the Qwen3-coder XML serve's OutputParser already reads (`<tool_call>\\n<function=NAME>\\n<parameter=K>\\nV\\n</parameter>\\n</function>\\n</tool_call>`);
     a tool result is its own turn `<|im_start|>tool\\n...\\n<|im_end|>`, not a user turn with `<tool_response>`.
-  * Stop ids: <|im_end|> 248046 and <|endoftext|> 248044.  Sampling defaults: thinking temperature 1.0 / top_p 0.95 / top_k 20; non-thinking 0.7 / 0.8 / 20 with presence penalty 1.5.
+  * Stop ids: <|im_end|> 248046 and <|endoftext|> 248044.  Sampling defaults: thinking temperature 1.0 / top_p 0.95 / top_k 20; non-thinking 0.7 / 0.8 / 20 with presence_penalty 0.0 on white (upstream 1.5 caused a 2.85x Hanzi/multilingual leak spike).
 """
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ EOS_IDS = (248046, 248044)                          # <|im_end|>, <|endoftext|>
 THINK_ID, THINK_END_ID = 248068, 248069
 TOOL_CALL_ID, TOOL_CALL_END_ID = 248058, 248059
 SAMPLING_THINKING = {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.0, "repetition_penalty": 1.0}
-SAMPLING_NON_THINKING = {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "repetition_penalty": 1.0}
+SAMPLING_NON_THINKING = {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.0, "repetition_penalty": 1.0}
 
 #: a client's word -> the template's `reasoning_effort` (None: thinking off)
 EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,

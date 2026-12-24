@@ -86,9 +86,9 @@ inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y,
     for (int i = 0; i < nblocks; ++i) {
         const uint8_t* blk = row + (size_t) i * Fmt32<TY>::bytes;
         rows_ahead(blk, pf);
-        // EX: independent integer accumulators a token (A of them) cut the dependent madd+add chain from eight steps to 8/A -
-        // few tokens have too little else in flight to hide it (integer sums, the same bits)
-        constexpr int A = EX ? (NT == 1 ? 4 : NT == 2 ? 2 : 1) : 1;
+        // #10404: Independent integer accumulators per token (A of them) cut the dependent madd+add / vpdpwssd chain
+        // from eight steps to 8/A for small NT (integer sums are associative, so 0-ULP bit-exact for both EX and Default).
+        constexpr int A = NT == 1 ? 4 : NT == 2 ? 2 : 1;
         __m256i acci[NT][A];
         for (int t = 0; t < NT; ++t)
             for (int a = 0; a < A; ++a) acci[t][a] = _mm256_setzero_si256();
@@ -616,13 +616,18 @@ void iq4nl_rows(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* con
     const __m128i m4b = _mm_set1_epi8(0x0f);
     const int nb = n / QK4_NL;
     const int pf = prefetch_distance();
+    const int pf_rows = (pf > 0 && row_bytes > 0) ? (int) (((size_t) pf + row_bytes - 1) / row_bytes) : 0;
     for (int r = r0; r < r1; ++r) {
         const uint8_t* row = w + (size_t) r * row_bytes;
+        if (pf_rows > 0 && r + pf_rows < r1) {
+            const uint8_t* p = row + (size_t) pf_rows * row_bytes;
+            for (size_t off = 0; off < row_bytes; off += 64)
+                _mm_prefetch((const char*) (p + off), _MM_HINT_T0);
+        }
         __m256 accf[NT];
         for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
         for (int ib = 0; ib < nb; ++ib) {
             const uint8_t* blk = row + (size_t) ib * sizeof(block_iq4_nl);
-            rows_ahead(blk, pf);
             const __m128i bits = _mm_loadu_si128((const __m128i*) (blk + 2));
             const __m128i lo = _mm_and_si128(bits, m4b);                      // values 0..15
             const __m128i hi = _mm_and_si128(_mm_srli_epi16(bits, 4), m4b);    // values 16..31
@@ -648,8 +653,10 @@ STRATA_ROWS_FN void iq4nl_nt(const uint8_t* w, size_t row_bytes, int n, const bl
         case 2: iq4nl_rows<2>(w, row_bytes, n, y, out, r0, r1); break;
         case 3: iq4nl_rows<3>(w, row_bytes, n, y, out, r0, r1); break;
         case 4: iq4nl_rows<4>(w, row_bytes, n, y, out, r0, r1); break;
-        default: for (int t0 = 0; t0 < nt; t0 += 4) {
-            const int k = nt - t0 < 4 ? nt - t0 : 4;
+        case 5: iq4nl_rows<5>(w, row_bytes, n, y, out, r0, r1); break;
+        case 6: iq4nl_rows<6>(w, row_bytes, n, y, out, r0, r1); break;
+        default: for (int t0 = 0; t0 < nt; t0 += 6) {
+            const int k = nt - t0 < 6 ? nt - t0 : 6;
             iq4nl_nt(w, row_bytes, n, y + t0, k, out + t0, r0, r1);
         }
     }

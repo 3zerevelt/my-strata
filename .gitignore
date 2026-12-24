@@ -127,3 +127,13 @@ node_modules/
 
 # scratch folder of local audit scripts (never committed)
 _tmp_audit/
+
+# my-strata local runtime state & machine-local overrides
+/.run/
+/state/
+/dist/
+/data/
+/.wllm-local.env
+/engine/CMakeUserPresets.json
+/bench/ledger.jsonl
+/bench/logs/

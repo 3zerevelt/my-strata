@@ -1,30 +1,4 @@
-# cmake/backends/hip.cmake - the AMD (HIP) parts of the root project: the gfx906 compat toolchain and sources, Strata's prompt kernels on HIP.
-#
-# Every block below is a macro: it runs in the scope of the caller (CMakeLists.txt calls it where the block used to be), so variables, targets and
-# their order are those of the single-file CMakeLists.txt it was cut from (cleanup 5.4; the build graph is identical).
-
-# HIP for gfx906 through the CUDA compat layer: the toolchain and the CUDA:: stand-in targets
-macro(strata_hip_gfx906_toolchain)
-  if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
-    set(CMAKE_HIP_ARCHITECTURES gfx906 CACHE STRING "HIP architectures" FORCE)
-  endif()
-  enable_language(HIP)
-  find_package(hip REQUIRED)
-  find_package(hipblas REQUIRED)
-  add_library(CUDA::cudart INTERFACE IMPORTED)
-  target_link_libraries(CUDA::cudart INTERFACE hip::host)
-  target_compile_definitions(CUDA::cudart INTERFACE STRATA_HIP_GFX906=1 __HIP_PLATFORM_AMD__=1)
-  target_include_directories(CUDA::cudart BEFORE INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/platform/hip_compat)
-  add_library(CUDA::cublas INTERFACE IMPORTED)
-  target_link_libraries(CUDA::cublas INTERFACE roc::hipblas CUDA::cudart)
-  set(CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/platform/hip_compat)
-  include_directories(BEFORE ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/platform/hip_compat)
-  add_compile_definitions(STRATA_HIP_GFX906=1)
-  message(STATUS "Strata: HIP (gfx906 compat) enabled, arch ${CMAKE_HIP_ARCHITECTURES}")
-  set(_strata_gpu_runtime_target CUDA::cudart)
-  set(_strata_gpu_blas_target CUDA::cublas)
-  set(_strata_gpu_include_directories ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-endmacro()
+# cmake/backends/hip.cmake - AMD HIP (gfx1101) prompt kernels and tests.
 
 
 # HIP: Strata's own prompt kernels (strata_pf_own, with mmq_absent.cpp for the MMQ half of moe_mmq.hpp; llama.cpp's MMQ left the tree in 0.2.16).  No ggml: the type ids are Strata's table
@@ -127,18 +101,4 @@ macro(strata_hip_prompt_tests)
     set_tests_properties(hip_prefill_decode_golden PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
     list(APPEND _strata_hip_tests hip_prefill_decode_golden)
 
-endmacro()
-
-# HIP gfx906: every CUDA source of the tree compiled as HIP
-macro(strata_hip_gfx906_sources)
-if(STRATA_HIP_GFX906)
-  file(GLOB_RECURSE _strata_cu CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cu ${CMAKE_CURRENT_SOURCE_DIR}/bench/micro/*.cu
-       ${CMAKE_CURRENT_SOURCE_DIR}/../terminal/tools/vision/*.cu)
-  set_source_files_properties(${_strata_cu} PROPERTIES LANGUAGE HIP)
-endif()
-
-if(STRATA_HIP_GFX906)
-  add_executable(gfx906_qsa_query_swizzle_probe bench/gfx906_qsa_query_swizzle_probe.cpp)
-  target_link_libraries(gfx906_qsa_query_swizzle_probe PRIVATE strata_kernels ${_strata_gpu_runtime_target})
-endif()
 endmacro()

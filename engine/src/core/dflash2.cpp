@@ -25,6 +25,15 @@
 #include <initializer_list>
 #include <stdexcept>
 
+#if defined(STRATA_OWN_CPU_QUANT)
+#include "strata/quant/act.hpp"
+#include "strata/quant/dequant.hpp"
+#define STRATA_DF2_Q4_HEAD 1
+#elif defined(STRATA_NATIVE_EXPERTS)
+#include "ggml.h"
+#define STRATA_DF2_Q4_HEAD 1
+#endif
+
 namespace strata::core {
 namespace {
 
@@ -38,6 +47,27 @@ bool mapped(size_t bytes, void** h, void** d) {
 }
 
 constexpr int GGML_Q8_0 = 8;
+constexpr int GGML_Q4_0 = 2;
+
+#ifdef STRATA_DF2_Q4_HEAD
+bool df2_to_float(int type, const void* src, float* dst, int64_t n) {
+#if defined(STRATA_OWN_CPU_QUANT)
+    return strata::quant::dequant_row((strata::quant::Type) type, src, dst, n);
+#else
+    const auto* t = ggml_get_type_traits((ggml_type) type);
+    if (t == nullptr || t->to_float == nullptr) return false;
+    t->to_float(src, dst, n);
+    return true;
+#endif
+}
+void df2_quant_q4_0(const float* x, void* dst, int64_t n) {
+#if defined(STRATA_OWN_CPU_QUANT)
+    strata::quant::quantize_q4_0_ref(x, dst, n);
+#else
+    ggml_quantize_chunk(GGML_TYPE_Q4_0, x, dst, 0, 1, n, nullptr);
+#endif
+}
+#endif
 
 }  // namespace
 
@@ -354,21 +384,55 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
 bool Dflash2Drafter::make_streams(std::string& err) {
     // the draft round runs while the verifier's async commit still has work on the card: a high-priority stream keeps it from queueing behind that
     // (CUDA by default; on HIP only with STRATA_DF2_PRIO=1, where the engine's other streams keep the default priority)
+    auto reset_streams = [&] {
+        if (cs_) { (void) cudaStreamDestroy(cs_); cs_ = nullptr; }
+        if (cs2_) { (void) cudaStreamDestroy(cs2_); cs2_ = nullptr; }
+    };
     int prio_lo = 0, prio_hi = 0;
+    cudaError_t ce = cudaSuccess;
 #if defined(STRATA_USE_HIP)
     static const bool hi_prio = [] { const char* e = std::getenv("STRATA_DF2_PRIO"); return e && e[0] == '1'; }();
-    if (hi_prio) hipDeviceGetStreamPriorityRange(&prio_lo, &prio_hi);
-    if (hipStreamCreateWithPriority(&cs_, hipStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess ||
-        hipStreamCreateWithPriority(&cs2_, hipStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess) {
-#else
-    static const bool hi_prio = [] { const char* e = std::getenv("STRATA_DF2_PRIO"); return !(e && e[0] == '0'); }();
-    cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi);
-    if (cudaStreamCreateWithPriority(&cs_, cudaStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess ||
-        cudaStreamCreateWithPriority(&cs2_, cudaStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess) {
-#endif
-        err = "dflash2: stream";
+    if (hi_prio && hipDeviceGetStreamPriorityRange(&prio_lo, &prio_hi) != hipSuccess) {
+        (void) hipGetLastError();
+        prio_lo = prio_hi = 0;
+    }
+    const int dprio = hi_prio ? prio_hi : 0;
+    ce = hipStreamCreateWithPriority(&cs_, hipStreamNonBlocking, dprio);
+    if (ce == cudaSuccess) ce = hipStreamCreateWithPriority(&cs2_, hipStreamNonBlocking, dprio);
+    if (ce != cudaSuccess) {
+        // #10735: some ROCm drivers/cards reject hipStreamCreateWithPriority even at priority 0;
+        // fall back cleanly to default non-blocking streams before failing.
+        reset_streams();
+        (void) cudaGetLastError();
+        ce = hipStreamCreateWithFlags(&cs_, hipStreamNonBlocking);
+        if (ce == cudaSuccess) ce = hipStreamCreateWithFlags(&cs2_, hipStreamNonBlocking);
+    }
+    if (ce != cudaSuccess) {
+        reset_streams();
+        err = std::string("dflash2: stream creation failed: ") + cudaGetErrorString(ce);
         return false;
     }
+#else
+    static const bool hi_prio = [] { const char* e = std::getenv("STRATA_DF2_PRIO"); return !(e && e[0] == '0'); }();
+    if (cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi) != cudaSuccess) {
+        (void) cudaGetLastError();
+        prio_lo = prio_hi = 0;
+    }
+    const int dprio = hi_prio ? prio_hi : 0;
+    ce = cudaStreamCreateWithPriority(&cs_, cudaStreamNonBlocking, dprio);
+    if (ce == cudaSuccess) ce = cudaStreamCreateWithPriority(&cs2_, cudaStreamNonBlocking, dprio);
+    if (ce != cudaSuccess) {
+        reset_streams();
+        (void) cudaGetLastError();
+        ce = cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking);
+        if (ce == cudaSuccess) ce = cudaStreamCreateWithFlags(&cs2_, cudaStreamNonBlocking);
+    }
+    if (ce != cudaSuccess) {
+        reset_streams();
+        err = std::string("dflash2: stream creation failed: ") + cudaGetErrorString(ce);
+        return false;
+    }
+#endif
     for (auto& e : ev_hs_)
         if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) { err = "dflash2: head events"; return false; }
     if (cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming) != cudaSuccess || cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess) {
@@ -568,9 +632,48 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         hw = dhead_;
         head_rows = (int64_t) vocab.size();
     }
-    if (!bind_raw(embed, hw, head->type(), head_rows, vocab, err)) return false;
+    int bind_head_type = head->type();
+    int64_t bind_row_bytes = row_bytes;
+    const char* head_q4_env = std::getenv("STRATA_DF2_HEAD_Q4");
+    const bool want_head_q4 = head_q4_env != nullptr && head_q4_env[0] == '1';
+    if (want_head_q4 && !vocab.empty() && !dhead_shared_ && dhead_ != nullptr && bind_head_type != GGML_Q4_0) {
+#ifdef STRATA_DF2_Q4_HEAD
+        const size_t in_row = (size_t) row_bytes;
+        const size_t out_row = (size_t) (N_ / 32) * 18;
+        const size_t n_rows = vocab.size();
+        std::vector<uint8_t> src(n_rows * in_row), dst(n_rows * out_row);
+        if (cudaMemcpy(src.data(), dhead_, src.size(), cudaMemcpyDeviceToHost) == cudaSuccess) {
+            std::vector<float> row((size_t) N_);
+            bool qok = true;
+            for (size_t r = 0; r < n_rows; ++r) {
+                if (!df2_to_float(bind_head_type, src.data() + r * in_row, row.data(), N_)) { qok = false; break; }
+                df2_quant_q4_0(row.data(), dst.data() + r * out_row, N_);
+            }
+            if (qok) {
+                uint8_t* q4_buf = nullptr;
+                if (cudaMalloc((void**) &q4_buf, dst.size()) == cudaSuccess &&
+                    cudaMemcpy(q4_buf, dst.data(), dst.size(), cudaMemcpyHostToDevice) == cudaSuccess) {
+                    cudaFree(dhead_);
+                    vram_ -= (uint64_t) (n_rows * in_row);
+                    dhead_ = q4_buf;
+                    vram_ += (uint64_t) dst.size();
+                    hw = dhead_;
+                    bind_head_type = GGML_Q4_0;
+                    bind_row_bytes = (int64_t) out_row;
+                    std::fprintf(stderr, "strata dflash2: STRATA_DF2_HEAD_Q4=1: draft head requantized to Q4_0 (%.1f MiB, was %.1f MiB)\n",
+                                 (double) dst.size() / 1048576.0, (double) src.size() / 1048576.0);
+                } else if (q4_buf) {
+                    cudaFree(q4_buf);
+                }
+            }
+        }
+#endif
+    }
+    if (!bind_raw(embed, hw, bind_head_type, head_rows, vocab, err)) return false;
     std::fprintf(stderr, "strata dflash2: %lld-token draft head (%.1f MiB%s), drafter %.0f MiB of VRAM (%s weights)\n", (long long) n_dvocab_,
-                 (double) (n_dvocab_ * row_bytes) / 1048576.0, dhead_shared_ ? ", the MTP drafter's copy, no second one" : "", (double) vram_ / 1048576.0, q4_ ? "Q4_0" : "Q8_0");
+                 (double) (n_dvocab_ * bind_row_bytes) / 1048576.0,
+                 dhead_shared_ ? ", the MTP drafter's copy, no second one" : (bind_head_type == GGML_Q4_0 ? ", Q4_0" : ""),
+                 (double) vram_ / 1048576.0, q4_ ? "Q4_0" : "Q8_0");
     // the pack's selector codebooks as Q4_0 rows (tools/dflash2_pack.py --q4_0-selector; strata_control/drafting.py reads this text from the program to know it can use that pack)
     if (find("candidate_selector.predecessor_codebook").dtype == "q4_0")
         std::fprintf(stderr, "strata dflash2: selector codebooks: Q4_0 rows (about 174 MiB less than bf16)\n");

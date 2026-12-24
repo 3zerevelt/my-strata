@@ -1,0 +1,58 @@
+# Desktop & Max fallback: ISTA-DASLab Qwen3.8-Flash-Next GSQ-RCO-IQ3_S (base) + Q8_0 PLE
+name = "flash-iq3s"
+description = "Desktop & Max fallback: ISTA GSQ-RCO-IQ3_S (base) + Q8_0 PLE (+ Huihui cvec in Desktop)"
+engine = "flash-next"
+model_name = "qwen3.8-flash-next-iq3s"
+modes = ["desktop", "max"]
+reasoning_loop_recovery = "recover"
+
+native = "${WLLM_DATA_DIR}/models/qwen3.8-flash-next/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf"
+pack_dir = "${WLLM_DATA_DIR}/packs/iq3_s"
+ple_gguf = "${WLLM_DATA_DIR}/models/engram/Qwen3.8-Flash-Next-engram-Q8_0.gguf_file"
+expert_profile = "terminal/data/expert-profile.bin"
+hipblaslt_table = "tuning/gfx1101-flash-next-hipblaslt-100401.txt"
+vision_mmproj = "${WLLM_DATA_DIR}/models/mmproj-Qwen3.8-Flash-Next-BF16.gguf"
+
+[drafter]
+mode = "dflash2"
+model = "${WLLM_DATA_DIR}/dflash2/qwen3.8-flash-next-dflash2.q4_0-selq4.pack"
+vocab = "${WLLM_DATA_DIR}/dflash2/draft_vocab.bin"
+fallback = "none"
+spec = 6
+draft_conf = 0.5
+
+[cvec]
+file = "${WLLM_DATA_DIR}/models/cvec/Huihui-Qwen3.8-Flash-Next-refusal-direction-r.gguf"
+scale = 1.0
+layer_range = "4,44"
+mode = "project"
+dir = "per-layer"
+default_desktop = true
+default_max = false
+
+[env]
+# All Flash-Next gfx1101 winners are baked into engine/include/strata/core/white_defaults.hpp
+
+[desktop]
+context = 262144
+kv = "int8"
+kv_resident = 20480
+vram_reserve_mib = 3072
+ram_budget_gib = 40.5
+ram_budget_vision_gib = 39.5
+pcie_frac = 0.25
+conv_cache_mib = 1024
+memguard_mib = 2500
+min_avail_budget_mib = 51000
+min_avail_mmap_mib = 24000
+
+[max]
+context = 262144
+kv = "int8"
+# 20480 VRAM KV cells (+344 VRAM expert slots: 4879 -> 5223); beats 65536 on both short (78.0 vs 77.65) and 76.5K decode (46.1 vs 45.3, 3/3 needles)
+kv_resident = 20480
+vram_reserve_mib = 256
+# Full RAM arena (~46.84 GiB) in Max mode; no budget cap needed
+pcie_frac = 0.25
+conv_cache_mib = 1792
+memguard_mib = 0

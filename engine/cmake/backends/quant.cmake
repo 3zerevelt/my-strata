@@ -75,34 +75,6 @@ macro(strata_quant_layer)
                                   "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx2;-mfma;-mf16c;-ffp-contract=fast")
     endif()
   endif()
-  if(NOT STRATA_CPU_X86 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
-    # the Arm tier (OWN-2N): ggml's NEON dots and Q8_0 / Q8_1 quantizers ported, compiled as ggml-cpu's arm64 flavour (armv8.2-a + dotprod + fp16 + i8mm, no SVE;
-    # the Spark's STRATA_PORTABLE build and the Mac's native build have those features and no SVE).  The i8mm code of ggml's dots is the two-row form, which the
-    # tier does not call; it is compiled out by constant propagation.  GCC contracts a multiply and an add into an FMA wherever it can in ggml's gnu11 C
-    # (-ffp-contract=fast); Clang's default (contract within one expression) is what ggml-cpu gets there, so only GCC is given the flag.
-    # The same goes for ggml-base's scalar references, which the pool's Q8_K quantizer (ggml's Arm Q8_K is `quantize_row_q8_K_ref`), the Q4_0 requantizer and
-    # the dequantizers are: on arm64 ggml-base is built with FMA and GCC fuses `iscale * x + 2^23 + 2^22` (nearest_int) and `x * id + 8.5` there, which it does not
-    # on x86 (no FMA in the baseline).  So on arm64 these two files are compiled with ggml-base's contraction, not the Generic contract's "off".
-    set(STRATA_QUANT_REF_CONTRACT "" CACHE STRING "arm64: -ffp-contract mode of act_ref.cpp and dequant.cpp (off|on|fast; empty: ggml-base's, fast under GCC and on under Clang)")
-    if(NOT "${STRATA_QUANT_REF_CONTRACT}" STREQUAL "")
-      set(_sq_ref_contract ${STRATA_QUANT_REF_CONTRACT})
-    elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-      set(_sq_ref_contract fast)
-    else()
-      set(_sq_ref_contract on)
-    endif()
-    set_source_files_properties(${_sq}/src/quant/act_ref.cpp ${_sq}/src/quant/dequant.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=${_sq_ref_contract}")
-    target_sources(strata_quant PRIVATE ${_sq}/src/quant/arm/dot_neon.cpp ${_sq}/src/quant/arm/act_neon.cpp)
-    target_compile_definitions(strata_quant PRIVATE STRATA_QUANT_ARM_TIERS=1)
-    set(STRATA_QUANT_NEON_EXTRA "" CACHE STRING "extra compile options for the Arm tier files (experiments), semicolon separated")
-    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-      set_source_files_properties(${_sq}/src/quant/arm/dot_neon.cpp ${_sq}/src/quant/arm/act_neon.cpp PROPERTIES COMPILE_OPTIONS
-                                  "-march=armv8.2-a+dotprod+fp16+i8mm;-ffp-contract=fast;${STRATA_QUANT_NEON_EXTRA}")
-    else()
-      set_source_files_properties(${_sq}/src/quant/arm/dot_neon.cpp ${_sq}/src/quant/arm/act_neon.cpp PROPERTIES COMPILE_OPTIONS
-                                  "-march=armv8.2-a+dotprod+fp16+i8mm;${STRATA_QUANT_NEON_EXTRA}")
-    endif()
-  endif()
   add_executable(quant_bench ${_sq}/tests/quant/quant_bench.cpp)   # one-thread GB/s of every kernel (no ggml); not a test
   target_link_libraries(quant_bench PRIVATE strata_quant)
   if(STRATA_BUILD_TESTS)

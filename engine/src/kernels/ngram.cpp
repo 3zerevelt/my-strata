@@ -44,6 +44,21 @@ namespace strata::kernels {
 namespace {
 /// The A/B arm.  Host-token-path only, so it needs no atomics; see the note on `ple_prefetch_enable`.
 bool g_ple_prefetch = true;
+
+#if !defined(_WIN32)
+// #11078: Ask the kernel to read the pages of a mapped table's rows ahead, all at once. For a table that was
+// touched at open but is NOT locked (RLIMIT_MEMLOCK too small): its pages are reclaimable, and a cache-line
+// prefetch of an evicted page does nothing, so each row of the window was a blocking major fault, one after
+// another. A hint cannot change a value.
+inline void hint_row_pages(const uint8_t* data, uint64_t n_rows, size_t rb, const uint32_t* rows, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        if (rows[i] >= n_rows) continue;
+        const uintptr_t r0 = (uintptr_t) (data + (size_t) rows[i] * rb);
+        const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
+        (void) madvise((void*) p0, (size_t) (r0 + rb - p0), MADV_WILLNEED);
+    }
+}
+#endif
 }  // namespace
 
 void ple_prefetch_enable(bool on) { g_ple_prefetch = on; }
@@ -579,6 +594,10 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
         }
         if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);
     }
+#else
+    if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked) {
+        hint_row_pages(impl_->data, impl_->n_rows, impl_->rb, rows16, (size_t) PLE_N_HEADS);
+    }
 #endif
 }
 
@@ -658,6 +677,10 @@ bool PleTable::issue(const uint32_t* rows16) {
             ++n;
         }
         if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);
+    }
+#else
+    if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked) {
+        hint_row_pages(impl_->data, impl_->n_rows, impl_->rb, rows16, (size_t) PLE_N_HEADS);
     }
 #endif
     impl_->pending = true;
@@ -906,6 +929,9 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         const uint64_t n_rows = impl_->n_rows;
         const size_t rb = impl_->rb;
         uint64_t valid_rows = 0;
+#if !defined(_WIN32)
+        if (g_ple_prefetch && !impl_->locked) hint_row_pages(data, n_rows, rb, rows, n);
+#endif
         const size_t pf = n >= 64 ? 16 : 4;
         for (size_t i = 0; i < n; ++i) {
 #if defined(__GNUC__) || defined(__clang__)

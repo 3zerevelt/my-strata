@@ -1,0 +1,49 @@
+# Desktop default: agentionai Qwen3.8-Flash-Next Gyro-L TQ3_0 (-noPLE) + Q8_0 PLE + Huihui cvec
+name = "flash-gyro-l"
+description = "Desktop default: Qwen3.8-Flash-Next Gyro-L TQ3_0 + Q8_0 PLE + Huihui cvec"
+engine = "flash-next"
+model_name = "qwen3.8-flash-next-gyro-l"
+modes = ["desktop"]
+reasoning_loop_recovery = "recover"
+
+native = "${WLLM_DATA_DIR}/models/qwen3.8-flash-next-gyro-l/Qwen3.8-Flash-Next-Gyro-L-TQ3_0-noPLE.gguf"
+pack_dir = "${WLLM_DATA_DIR}/packs/gyro-custom-gyro-l"
+vision_pack_dir = "${WLLM_DATA_DIR}/packs/gyro-custom-gyro-l-vision"
+ple_gguf = "${WLLM_DATA_DIR}/models/engram/Qwen3.8-Flash-Next-engram-Q8_0.gguf_file"
+expert_profile = "terminal/data/expert-profile.bin"
+hipblaslt_table = "tuning/gfx1101-flash-next-hipblaslt-100401.txt"
+vision_mmproj = "${WLLM_DATA_DIR}/models/mmproj-Qwen3.8-Flash-Next-BF16.gguf"
+
+[drafter]
+mode = "dflash2"
+model = "${WLLM_DATA_DIR}/dflash2/qwen3.8-flash-next-dflash2.q4_0-selq4.pack"
+vocab = "${WLLM_DATA_DIR}/dflash2/draft_vocab.bin"
+fallback = "none"
+spec = 6
+draft_conf = 0.7
+
+[cvec]
+file = "${WLLM_DATA_DIR}/models/cvec/Huihui-Qwen3.8-Flash-Next-refusal-direction-r.gguf"
+scale = 1.0
+layer_range = "4,44"
+mode = "project"
+dir = "per-layer"
+default_desktop = true
+default_max = false
+
+[env]
+# All Flash-Next gfx1101 winners (including Q8_PACKED=0 / Q8_INPLACE=0 / FETCH_BLOCKS=16) are baked into white_defaults.hpp.
+
+[desktop]
+context = 262144
+kv = "int8"
+kv_resident = 20480
+vram_reserve_mib = 3072
+ram_budget_gib = 40.5
+ram_budget_vision_gib = 39.5
+# Rebalanced after 8 KiB L1d TQP AVX2 speedup (10.5 -> 14.3 GB/s CPU pool): 47.4 med / 57.35 code (+9.8%, 0 pauses)
+pcie_frac = 0.48
+conv_cache_mib = 1024
+memguard_mib = 2500
+min_avail_budget_mib = 51000
+min_avail_mmap_mib = 24000

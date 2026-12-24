@@ -427,6 +427,7 @@ struct GpuPlanSink {
     bool device_hits_only = false;   ///< STRATA_VERIFY_DEVICE_HITS=1: GPU built its own hit plan; host only marks kind[]
     uint32_t want_flag = 0;          ///< direct GPU-to-GPU: flag value to signal upon peer completion
     bool peer_signals_flag = false;  ///< direct GPU-to-GPU: set when peer GPU directly signals the flag over PCIe
+    bool last_group = true;          ///< true on the final token group of a layer (safe for resident in-kernel swap-back)
 };
 
 /// Verifier::set_pcie_balance: a verify window's costs, fitted to each layer's measured times (ms, least squares with
@@ -699,6 +700,11 @@ struct ExpertDispatch {
     int64_t fetch_admitted = 0;
     bool fetch_log_on = false;          ///< STRATA_ADAPT_FETCH_VERIFY: keep the admissions for a read-back
     std::vector<std::pair<int64_t, int32_t>> fetch_log;   ///< (layer * n_expert + expert, slot)
+    /// STRATA_ADAPT_FETCH_RESIDENT=1: non-null when fetch_admit runs against a FileExpertSource's pinned RAM complement.
+    /// Evicted victims not already in RAM are swapped back in-place by fetch_blobs_kernel and committed after ver.run().
+    class FileExpertSource* fetch_resident_src = nullptr;
+    struct FetchExchange { int32_t layer, in, out, slot; };
+    std::vector<FetchExchange> fetch_exchanges;
     int64_t multi_misses = 0;      ///< distinct (layer, expert) pairs the CPU computed in verify windows
     int64_t multi_entries = 0;     ///< routed (token, expert) entries the CPU served in verify windows
     /// Multi-GPU: the second GPU's tier.  Its experts are computed there instead of on the CPU (kind 2).
@@ -874,6 +880,12 @@ public:
     void set_foresight_swap(ForesightSwap* fs) { fs_swap_.store(fs, std::memory_order_release); }
     /// The compact copy's blob of `(layer, expert)`, or null; not counted as a read (any thread).
     const uint8_t* resident_blob(int64_t layer, int64_t expert) const;
+    /// STRATA_ADAPT_FETCH_RESIDENT=1: whether in-kernel full-duplex PCIe swap-back is allowed right now.
+    bool can_direct_exchange() const;
+    /// STRATA_ADAPT_FETCH_RESIDENT=1: commit an in-kernel swap-back after ver.run() synced (`out` now sits in `in`'s RAM slot).
+    bool commit_direct_exchange(int64_t layer, int64_t in, int64_t out);
+    /// STRATA_ADAPT_FETCH_VERIFY=1: compare the pinned RAM copy of `(layer, expert)` byte-for-byte against the source file.
+    bool verify_resident_against_file(int64_t layer, int64_t expert, std::string& err);
     int64_t exchanges() const { return exchanges_; }
     /// STRATA_RAM_ADAPT: the compact copy gives `out`'s place to `in`, read from the file, so the RAM tier can follow
     /// the conversation as the VRAM tier does.  Both are experts of `layer` (one blob size), `out` is held by the copy

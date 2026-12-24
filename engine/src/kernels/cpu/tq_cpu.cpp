@@ -27,6 +27,17 @@ namespace {
 
 alignas(64) int16_t g_table[(tq_detail::kTqStateMask + 1) * 4];
 alignas(64) int16_t g_table_c[(tq_detail::kTqStateMask + 1) * 4];
+alignas(64) uint32_t g_pair_table[2048];
+
+void fill_pair_table() {
+    for (uint32_t p = 0; p < 2048u; ++p) {
+        const float v0 = tq_detail::tq_half_to_float(tq_lut_f16[2 * p + 0]) * 8192.0f;
+        const float v1 = tq_detail::tq_half_to_float(tq_lut_f16[2 * p + 1]) * 8192.0f;
+        const uint16_t w0 = (uint16_t) (int16_t) (v0 < 0.0f ? v0 - 0.5f : v0 + 0.5f);
+        const uint16_t w1 = (uint16_t) (int16_t) (v1 < 0.0f ? v1 - 0.5f : v1 + 0.5f);
+        g_pair_table[p] = (uint32_t) w0 | ((uint32_t) w1 << 16);
+    }
+}
 
 void fill_table() {
     for (uint32_t s = 0; s <= tq_detail::kTqStateMask; ++s) {
@@ -127,6 +138,12 @@ const int16_t* tq_state_table() {
     static std::once_flag once;
     std::call_once(once, fill_table);
     return g_table;
+}
+
+const uint32_t* tq_pair_table() {
+    static std::once_flag once;
+    std::call_once(once, fill_pair_table);
+    return g_pair_table;
 }
 
 const int16_t* tq_state_table_computed() {

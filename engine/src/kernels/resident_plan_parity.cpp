@@ -15,6 +15,8 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -64,8 +66,20 @@ int main() {
     for (int n = 1; n <= 80; ++n) {
         for (int variant = 0; variant < 4; ++variant) {
             const int pool = variant == 0 ? 3 : (variant == 1 ? 12 : (variant == 2 ? 40 : 512));
+#ifdef STRATA_Q4_OPT
+            // resident_plan_warp_kernel's T==1 (n == k) fast path assumes a single token's top-k experts are strictly distinct.
+            if (n == K && pool < K) continue;
+#endif
             std::vector<int32_t> ids(n);
             for (int i = 0; i < n; ++i) ids[i] = (int32_t) ((rng() % pool) * (512 / pool));
+#ifdef STRATA_Q4_OPT
+            if (n == K) {
+                for (int i = 0; i < n; ++i) {
+                    while (std::find(ids.begin(), ids.begin() + i, ids[i]) != ids.begin() + i)
+                        ids[i] = (int32_t) ((rng() % pool) * (512 / pool));
+                }
+            }
+#endif
             const bool use_off = (n + variant) % 2 == 1;
             ck(cudaMemcpy(d_ids, ids.data(), n * 4, cudaMemcpyHostToDevice), "ids");
 
@@ -268,6 +282,132 @@ int main() {
             }
         }
     }
+
+#ifdef STRATA_Q4_OPT
+    // Fused route_and_hits_plan_publish_256x8 parity (n_tok = 1..8, NE = 256, K = 8):
+    // verifies top-8 ids/weights, partial-VRAM hit plan (memcmp vs build_device_hits_plan), m_ids,
+    // conditional m_x copy (copied on miss, untouched sentinel on 100% hit), and posted m_seq == ring_val.
+    {
+        const int QK = 8, QNE = 256, QN = 2048;
+        const long long qcapx = (long long) k::kVerifyMaxT * QK;
+        const long long qptr_off = ((4 + (qcapx + 1) + 2 * qcapx) + 1) & ~1ll;
+        const size_t qplan_words = (size_t) (qptr_off + 4 * qcapx + qcapx + 16);
+        float *d_qlog = nullptr, *d_qw = nullptr, *d_qx = nullptr;
+        int32_t *d_qids = nullptr, *d_qres = nullptr, *d_qplan = nullptr;
+        float *h_mx = nullptr, *m_mx = nullptr;
+        int32_t *h_mids = nullptr, *m_mids = nullptr;
+        uint32_t *h_mseq = nullptr, *m_mseq = nullptr;
+        ck(cudaMalloc(&d_qlog, 8 * QNE * sizeof(float)), "qlog");
+        ck(cudaMalloc(&d_qw, 8 * QK * sizeof(float)), "qw");
+        ck(cudaMalloc(&d_qx, 8 * QN * sizeof(float)), "qx");
+        ck(cudaMalloc(&d_qids, 8 * QK * sizeof(int32_t)), "qids");
+        ck(cudaMalloc(&d_qres, QNE * sizeof(int32_t)), "qres");
+        ck(cudaMalloc(&d_qplan, qplan_words * sizeof(int32_t)), "qplan");
+        ck(cudaHostAlloc((void**) &h_mx, 8 * QN * sizeof(float), cudaHostAllocMapped), "h_mx");
+        ck(cudaHostGetDevicePointer((void**) &m_mx, h_mx, 0), "m_mx");
+        ck(cudaHostAlloc((void**) &h_mids, 8 * QK * sizeof(int32_t), cudaHostAllocMapped), "h_mids");
+        ck(cudaHostGetDevicePointer((void**) &m_mids, h_mids, 0), "m_mids");
+        ck(cudaHostAlloc((void**) &h_mseq, 64, cudaHostAllocMapped), "h_mseq");
+        ck(cudaHostGetDevicePointer((void**) &m_mseq, h_mseq, 0), "m_mseq");
+
+        std::uniform_real_distribution<float> dist(-3.0f, 3.0f);
+        std::vector<float> h_qx(8 * QN);
+        for (size_t i = 0; i < h_qx.size(); ++i) h_qx[i] = dist(rng);
+        ck(cudaMemcpy(d_qx, h_qx.data(), h_qx.size() * sizeof(float), cudaMemcpyHostToDevice), "qx_cp");
+
+        uint32_t ring = 1;
+        for (int pct : {0, 35, 75, 100}) {
+            std::vector<int32_t> qres(QNE, -1);
+            for (int e = 0; e < QNE; ++e)
+                if (pct == 100 || (pct > 0 && (int) (rng() % 100) < pct)) qres[e] = res[e];
+            ck(cudaMemcpy(d_qres, qres.data(), QNE * sizeof(int32_t), cudaMemcpyHostToDevice), "qres_cp");
+            for (int n_tok : {1, 2, 4, 6, 8}) {
+                std::vector<float> qlog((size_t) n_tok * QNE);
+                for (float& v : qlog) v = dist(rng);
+                // Force some expert collisions across tokens by boosting a few shared experts.
+                for (int t = 0; t < n_tok; ++t) {
+                    qlog[(size_t) t * QNE + 7] += 4.0f;
+                    qlog[(size_t) t * QNE + 42] += 3.5f;
+                    qlog[(size_t) t * QNE + 199] += 3.0f;
+                }
+                ck(cudaMemcpy(d_qlog, qlog.data(), qlog.size() * sizeof(float), cudaMemcpyHostToDevice), "qlog_cp");
+                // Host top-8 reference matching topk_256x8_warp
+                std::vector<int32_t> ref_ids((size_t) n_tok * QK);
+                std::vector<float> ref_w((size_t) n_tok * QK);
+                bool ref_has_miss = false;
+                for (int t = 0; t < n_tok; ++t) {
+                    std::vector<int> idx(QNE);
+                    for (int e = 0; e < QNE; ++e) idx[e] = e;
+                    std::partial_sort(idx.begin(), idx.begin() + QK, idx.end(), [&](int a, int b) {
+                        const float va = qlog[(size_t) t * QNE + a], vb = qlog[(size_t) t * QNE + b];
+                        return va > vb || (va == vb && a < b);
+                    });
+                    const float top0 = qlog[(size_t) t * QNE + idx[0]];
+                    float sum = 0.0f;
+                    for (int r = 0; r < QK; ++r) {
+                        ref_ids[(size_t) t * QK + r] = idx[r];
+                        if (qres[idx[r]] < 0) ref_has_miss = true;
+                        ref_w[(size_t) t * QK + r] = std::exp(qlog[(size_t) t * QNE + idx[r]] - top0);
+                        sum += ref_w[(size_t) t * QK + r];
+                    }
+                    sum = std::max(sum, 6.103515625e-5f);
+                    for (int r = 0; r < QK; ++r) ref_w[(size_t) t * QK + r] /= sum;
+                }
+                for (int use_off = 0; use_off < 2; ++use_off) {
+                    std::vector<int32_t> ref_plan(qplan_words, 0);
+                    strata::core::build_device_hits_plan(ref_ids.data(), n_tok * QK, QK, qres.data(), QNE,
+                                                         (uintptr_t) cache_base, use_off ? off.data() : nullptr,
+                                                         blob, ref_plan.data(), qcapx);
+                    ck(cudaMemset(d_qplan, 0xAB, qplan_words * sizeof(int32_t)), "fill_qplan");
+                    std::memset(h_mx, 0xAB, (size_t) n_tok * QN * sizeof(float));
+                    std::memset(h_mids, 0xCD, (size_t) n_tok * QK * sizeof(int32_t));
+                    *h_mseq = 0u;
+                    k::route_and_hits_plan_publish_256x8(d_qlog, d_qids, d_qw, n_tok, d_qres, cache_base,
+                                                         use_off ? d_off : nullptr, blob, d_qplan, qcapx,
+                                                         d_qx, QN, m_mx, m_mids, m_mseq, ring, nullptr);
+                    ck(cudaDeviceSynchronize(), "sync_rhpp");
+                    std::vector<int32_t> got_ids((size_t) n_tok * QK), got_plan(qplan_words);
+                    std::vector<float> got_w((size_t) n_tok * QK);
+                    ck(cudaMemcpy(got_ids.data(), d_qids, got_ids.size() * 4, cudaMemcpyDeviceToHost), "got_qids");
+                    ck(cudaMemcpy(got_w.data(), d_qw, got_w.size() * 4, cudaMemcpyDeviceToHost), "got_qw");
+                    ck(cudaMemcpy(got_plan.data(), d_qplan, qplan_words * 4, cudaMemcpyDeviceToHost), "got_qplan");
+
+                    const int groups = ref_plan[0];
+                    const int entries = ref_plan[1];
+                    const int32_t* gdst = got_plan.data() + 4 + qcapx + 1;
+                    const int32_t* rdst = ref_plan.data() + 4 + qcapx + 1;
+                    bool ok = (*h_mseq == ring) &&
+                              std::memcmp(got_ids.data(), ref_ids.data(), got_ids.size() * 4) == 0 &&
+                              std::memcmp(h_mids, ref_ids.data(), got_ids.size() * 4) == 0 &&
+                              std::memcmp(got_plan.data(), ref_plan.data(), 3 * 4) == 0 &&
+                              std::memcmp(got_plan.data() + 4, ref_plan.data() + 4, (size_t) (groups + 1) * 4) == 0 &&
+                              std::memcmp(gdst, rdst, (size_t) entries * 4) == 0 &&
+                              std::memcmp(gdst + qcapx, rdst + qcapx, (size_t) entries * 4) == 0 &&
+                              std::memcmp(got_plan.data() + qptr_off, ref_plan.data() + qptr_off, (size_t) groups * 8) == 0 &&
+                              got_plan[(size_t) (qptr_off + 4 * qcapx)] == entries;
+                    for (size_t i = 0; i < got_w.size(); ++i)
+                        if (std::fabs(got_w[i] - ref_w[i]) > 1e-6f) ok = false;
+                    if (ref_has_miss) {
+                        ok = ok && std::memcmp(h_mx, h_qx.data(), (size_t) n_tok * QN * sizeof(float)) == 0;
+                    } else {
+                        const uint8_t* p = reinterpret_cast<const uint8_t*>(h_mx);
+                        for (size_t i = 0; i < (size_t) n_tok * QN * sizeof(float); ++i)
+                            if (p[i] != 0xAB) { ok = false; break; }
+                    }
+                    ++cases;
+                    if (!ok) {
+                        std::printf("    *** route_and_hits_plan_publish_256x8 pct=%d n_tok=%d use_off=%d miss=%d seq=%u(want %u) differs ***\n",
+                                    pct, n_tok, use_off, (int) ref_has_miss, *h_mseq, ring);
+                        ++bad;
+                    }
+                    ++ring;
+                }
+            }
+        }
+        cudaFree(d_qlog); cudaFree(d_qw); cudaFree(d_qx); cudaFree(d_qids); cudaFree(d_qres); cudaFree(d_qplan);
+        cudaFreeHost(h_mx); cudaFreeHost(h_mids); cudaFreeHost(h_mseq);
+    }
+#endif
 
     std::printf("resident_plan: %d cases, %d failures\n", cases, bad);
     if (bad) return 1;

@@ -190,6 +190,15 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
                           const int32_t* res_layer, const uint8_t* cache_base,
                           const unsigned long long* slot_off, long long blob, int32_t* plan,
                           long long capx, void* stream, uint32_t* plan_err = nullptr);
+/// Fused router top-8 (256 experts) + partial-VRAM device hits plan + conditional doorbell publish (n_tok in 1..8).
+/// Replaces native_router_topk_logits + resident_hits_plan + doorbell_publish_res with one launch and a direct posted
+/// ring store (no PCIe RMW). Bitwise exact to the three-launch path (first-occurrence groups, ascending entries).
+void route_and_hits_plan_publish_256x8(const float* logits, int32_t* ids, float* weights, int n_tok,
+                                       const int32_t* res_layer, const uint8_t* cache_base,
+                                       const unsigned long long* slot_off, long long blob, int32_t* plan,
+                                       long long capx, const float* x, int n_embd,
+                                       float* m_x, int32_t* m_ids, uint32_t* m_seq, uint32_t ring_val,
+                                       void* stream);
 /// Fused single-row MTP greedy argmax + top-1 softmax probability + optional dvocab map + R_src->R_dst select.
 void mtp_greedy_select_prob(const float* logits, int n_vocab, const int32_t* dvocab,
                             const float* R_src, int64_t R_stride, const int32_t* row_dev,
@@ -296,11 +305,12 @@ void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int3
 /// be mapped host memory read after the window's own sync.  Graph-capturable; CUDA and HIP.
 inline constexpr int kNonfiniteBlocks = 16;
 void logits_nonfinite_rows(const float* logits, int n_rows, int n, uint32_t* flags, void* stream);
-/// True where row_top_prob_split runs as its own kernel (CUDA; AMD keeps the one-block row_top_prob, so it calls
-/// that).  STRATA_MULTI_BLOCK_ARGMAX=0: off.
+/// True where row_top_prob_split runs as its own kernel: CUDA, HIP gfx12 / gfx1101 by default, or any wave32 HIP
+/// device with STRATA_MULTI_BLOCK_ARGMAX=1 (wave64 HIP keeps the one-block row_top_prob).  STRATA_MULTI_BLOCK_ARGMAX=0: off.
 bool multi_block_head_ops();
-/// True where the verify head's and the draft's greedy pick should be argmax_rows: sm_80 to sm_89 (the one-block
-/// kernel is slow there; sm_90+ has sample_tokens' cluster kernel, other cards keep sample_tokens).
+/// True where the verify head's and the draft's greedy pick should be argmax_rows: CUDA sm_80 to sm_89 (sm_7x opt-in
+/// via STRATA_ARGMAX_ROWS_SM70=1; sm_90+ has sample_tokens' cluster kernel), or HIP where multi_block_head_ops() is
+/// enabled.  STRATA_ARGMAX_ROWS=0 forces sample_tokens.
 bool argmax_rows_wanted();
 /// Dense-attention step records for `n` cells: [cell, cell+1, (cell+1)/4, cell+1] from cells[i] (device memory).
 void dense_steps(const int32_t* cells, int n, int32_t* steps, void* stream);

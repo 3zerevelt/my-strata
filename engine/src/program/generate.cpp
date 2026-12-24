@@ -817,7 +817,7 @@ struct Options {
     double rope_scale = 0;              ///< --rope-scale F: the extension factor; 0 = the flag is absent (the model file's, else 1 = off)
     double rope_freq_base = 0;          ///< --rope-freq-base N: 0 = the model's (1e7)
     double rope_freq_scale = 0;         ///< --rope-freq-scale F: the raw ggml knob; 0 = 1/--rope-scale
-    double yarn_orig_ctx = 0;           ///< --yarn-orig-ctx N: 0 = the model's, else 262144
+    double yarn_orig_ctx = 0;           ///< --yarn-orig-ctx N: 0 = the model file's original_context_length, else its context_length, else 262144
     double yarn_ext_factor = -1.0;      ///< --yarn-ext-factor F: <0 = auto (1 for yarn, 0 otherwise)
     double yarn_attn_factor = 1.0;      ///< --yarn-attn-factor F
     double yarn_beta_fast = 32.0;       ///< --yarn-beta-fast F
@@ -1322,7 +1322,8 @@ void usage() {
                  "                       factor, else 1 = off)\n"
                  "  --rope-freq-base N   the raw ggml knobs: the frequency base (0 = the model's 1e7) and\n"
                  "  --rope-freq-scale F  the angle shrink (0 = 1/--rope-scale)\n"
-                 "  --yarn-orig-ctx N    the trained context the correction targets (0 = 262144)\n"
+                 "  --yarn-orig-ctx N    the trained context the correction targets (0 = the model file's\n"
+                 "                       original_context_length, else its context_length, else 262144)\n"
                  "  --yarn-ext-factor F --yarn-attn-factor F --yarn-beta-fast F --yarn-beta-slow F\n"
                  "                       YaRN's knobs; defaults: -1 (auto: 1 for yarn), 1, 32, 1\n"
                  "  --greedy             argmax (the default)\n"
@@ -1466,7 +1467,7 @@ void usage() {
                  "  --deterministic      (or STRATA_DETERMINISTIC=1; off by default) the same prompt and settings give the\n"
                  "                       same answer on every run: every missed expert is computed on the GPU (--pcie-frac 1\n"
                  "                       when you give none) and the prompt does not use CPU experts\n"
-                 "                       (STRATA_PREFILL_CPU_SHARE=0). Decode about 3% slower with the model mostly cached\n"
+                 "                       (STRATA_PREFILL_CPU_SHARE=0). Decode about 3%% slower with the model mostly cached\n"
                  "  --gpu-stages         R0.9: capture the layer as three graphs (mixer / ffn+router / post)\n"
                  "                       and time them from OUTSIDE the capture.  The per-stage table on the\n"
                  "                       real graph that --stage-timing cannot give.  Prints and exits.\n"
@@ -2427,6 +2428,12 @@ std::string draft_costs_key(int argc, char** argv, const std::string& extra, boo
 /// STRATA_ADAPT_FETCH_MARGIN: the admission's thresholds (default 1 and 0.5).
 int adapt_fetch() {
     static const int v = [] { const char* e = std::getenv("STRATA_ADAPT_FETCH"); return e ? std::max(0, std::min(2, std::atoi(e))) : 0; }();
+    return v;
+}
+
+/// STRATA_ADAPT_FETCH_RESIDENT=1 (opt-in): allow STRATA_ADAPT_FETCH in resident-budget mode using in-kernel full-duplex PCIe swap-back.
+bool adapt_fetch_resident() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_ADAPT_FETCH_RESIDENT"); return e != nullptr && std::atoi(e) != 0; }();
     return v;
 }
 
@@ -3727,18 +3734,23 @@ static void exit_if_gpu_fatal(const std::string& err) {
         }
         if (fire) exit_gpu_fatal("injected (STRATA_INJECT_FATAL): an illegal memory access was encountered");
     }
+    static const char* const gone[] = {"illegal memory access", "illegal address", "unspecified launch failure", "launch failure",
+                                       "hardware exception", "illegal instruction", "misaligned address", "uncorrectable", "launch timed out",
+                                       "device-side assert", "device lost"};
+    const auto has_fatal_phrase = [](const std::string& s) {
+        for (const char* w : gone)
+            if (s.find(w) != std::string::npos) return true;
+        return false;
+    };
     const cudaError_t sticky = cudaPeekAtLastError();
     if (sticky != cudaSuccess) {
         // (by the runtime's own text, so that CUDA, HIP and SYCL builds read it the same way)
         const std::string text = cudaGetErrorString(sticky);
-        static const char* const gone[] = {"illegal memory access", "illegal address", "unspecified launch failure", "launch failure",
-                                           "hardware exception", "illegal instruction", "misaligned address", "uncorrectable", "launch timed out",
-                                           "device-side assert"};
-        bool context_gone = false;
-        for (const char* w : gone)
-            if (text.find(w) != std::string::npos) context_gone = true;
-        if (context_gone) exit_gpu_fatal(err.empty() ? std::string(cudaGetErrorString(sticky)) : err);
+        if (has_fatal_phrase(text)) exit_gpu_fatal(err.empty() ? text : err);
     }
+    // #10775: even when an upstream error path already consumed the sticky runtime status, a fatal phrase in `err`
+    // means the device context is poisoned and must exit cleanly so the server restarts it rather than hanging.
+    if (!err.empty() && has_fatal_phrase(err)) exit_gpu_fatal(err);
 }
 
 namespace {
@@ -5082,6 +5094,26 @@ int main(int argc, char** argv) {
         return n > 0 ? n : 0;
     }();
     strata::core::set_primary_device(primary_device);
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+    {
+        // #10603: validate HIP device visibility before any host-pin / arena allocation so a stale
+        // --gpu / HIP_VISIBLE_DEVICES index or broken ROCm driver fails with a clear diagnostic.
+        int n_vis = 0;
+        const cudaError_t hip_rc = cudaGetDeviceCount(&n_vis);
+        if (hip_rc != cudaSuccess || n_vis < 1) {
+            (void) cudaGetLastError();
+            const char* hvd = std::getenv("HIP_VISIBLE_DEVICES");
+            std::fprintf(stderr,
+                         "strata generate: no ROCm/HIP GPU is visible (%s)%s%s. "
+                         "Check that your AMD driver supports ROCm/HIP and that --gpu / HIP_VISIBLE_DEVICES "
+                         "does not select a disabled or removed GPU index (#10603).\n",
+                         hip_rc != cudaSuccess ? cudaGetErrorString(hip_rc) : "0 devices",
+                         (hvd && hvd[0]) ? " with HIP_VISIBLE_DEVICES=" : "",
+                         (hvd && hvd[0]) ? hvd : "");
+            return 2;
+        }
+    }
+#endif
     if (strata::core::rdna23_enabled()) {
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
         const strata::core::Rdna23Card card = strata::core::rdna23_device_card(primary_device);
@@ -6112,7 +6144,7 @@ int main(int argc, char** argv) {
         // The model file's rope keys (llama.cpp's names under the arch prefix), when it carries any - the
         // artifact today ships none, so this is a no-op defaults channel for future fine-tunes.
         std::string gguf_rope_type;
-        double gguf_rope_base = 0, gguf_rope_factor = 0, gguf_rope_orig_ctx = 0;
+        double gguf_rope_base = 0, gguf_rope_factor = 0, gguf_rope_orig_ctx = 0, gguf_ctx_train = 0;
         if (!o.native_preset.empty()) {
             // The geometry is the model file's (core::geometry_from_gguf: every "<arch>.*" shape key), checked
             // against the shapes this engine's kernels are built for.  The expert count and top-k are run-time
@@ -6135,6 +6167,9 @@ int main(int argc, char** argv) {
                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.factor")) gguf_rope_factor = v->num();
                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.original_context_length"))
                     gguf_rope_orig_ctx = v->num();
+                // the file's own trained context (llama.cpp's n_ctx_train, and its n_ctx_orig_yarn when the file names
+                // no original_context_length): Qwen4 ships 1048576 here, so the compiled 262144 must not stand in for it
+                if (const strata::MetaValue* v = model_gguf.get(p + "context_length")) gguf_ctx_train = v->num();
                 // The PLE hash constants (multipliers, head sizes, head offsets) when the file carries them; the artifact's
                 // own values stay the default for a file that does not.
                 {
@@ -6182,6 +6217,7 @@ int main(int argc, char** argv) {
         else if (gguf_rope_base > 1.0) rope_cfg.freq_base = gguf_rope_base;
         if (o.yarn_orig_ctx > 0) rope_cfg.orig_ctx = o.yarn_orig_ctx;
         else if (gguf_rope_orig_ctx >= 1) rope_cfg.orig_ctx = gguf_rope_orig_ctx;
+        else if (gguf_ctx_train >= 1) rope_cfg.orig_ctx = gguf_ctx_train;
         rope_cfg.freq_scale_in = o.rope_freq_scale;
         rope_cfg.ext_factor = o.yarn_ext_factor >= 0 ? o.yarn_ext_factor
                                                      : (rope_cfg.type == RST::YaRN ? 1.0 : 0.0);
@@ -9006,13 +9042,30 @@ int main(int argc, char** argv) {
 #endif
                     }
                 } else if (df2_solo) {
-                    std::fprintf(stderr, "strata generate: --draft dflash2 --draft-fallback none: %s. DFlash2 needs about 1.2 GiB of VRAM; there is no MTP to draft instead, so the start ends here%s\n",
-                                 err.c_str(), vram_free_note().c_str());
+                    const bool oom_like = err.find("out of memory") != std::string::npos ||
+                                          err.find("VRAM") != std::string::npos ||
+                                          err.find("alloc") != std::string::npos ||
+                                          err.find("memory") != std::string::npos;
+                    if (oom_like) {
+                        std::fprintf(stderr, "strata generate: --draft dflash2 --draft-fallback none: %s. DFlash2 needs about 1.2 GiB of VRAM; there is no MTP to draft instead, so the start ends here%s\n",
+                                     err.c_str(), vram_free_note().c_str());
+                    } else {
+                        std::fprintf(stderr, "strata generate: --draft dflash2 --draft-fallback none: %s; there is no MTP to draft instead, so the start ends here%s\n",
+                                     err.c_str(), vram_free_note().c_str());
+                    }
                     return 1;
                 } else {
-                    std::fprintf(stderr, "strata generate: --draft dflash2: %s. DFlash2 needs about 1.2 GiB of VRAM (the pack 0.76 GiB, its buffers and K/V ring "
-                                         "0.25 GiB, a draft head 0.2 GiB); start with --vram-reserve-mib 1900 to keep it (the expert cache then gives up about 2.5%% "
-                                         "of its experts to the CPU), or a smaller --max-context. The MTP drafts instead.\n", err.c_str());
+                    const bool oom_like = err.find("out of memory") != std::string::npos ||
+                                          err.find("VRAM") != std::string::npos ||
+                                          err.find("alloc") != std::string::npos ||
+                                          err.find("memory") != std::string::npos;
+                    if (oom_like) {
+                        std::fprintf(stderr, "strata generate: --draft dflash2: %s. DFlash2 needs about 1.2 GiB of VRAM (the pack 0.76 GiB, its buffers and K/V ring "
+                                             "0.25 GiB, a draft head 0.2 GiB); start with --vram-reserve-mib 1900 to keep it (the expert cache then gives up about 2.5%% "
+                                             "of its experts to the CPU), or a smaller --max-context. The MTP drafts instead.\n", err.c_str());
+                    } else {
+                        std::fprintf(stderr, "strata generate: --draft dflash2: %s. The MTP drafts instead.\n", err.c_str());
+                    }
                 }
             } else if (df2_solo) {
                 std::fprintf(stderr, "strata generate: --draft dflash2 --draft-fallback none: DFlash2 is off here: %s; there is no MTP to draft instead, so the start ends here\n", why);
@@ -12107,8 +12160,9 @@ int main(int argc, char** argv) {
         if (o.resident_cpu_experts) {
             const uint64_t total = strata::kernels::cpu::expert_layout().total;
             const uint64_t cached = (uint64_t) std::max<int64_t>(0, (int64_t) xcache.bytes());
-            pin_mib = ((total > cached ? total - cached : 0) +
-                       (uint64_t) std::max<int64_t>(0, lend_slots(8192)) * strata::kernels::cpu::expert_layout().max_blob) >> 20;
+            const uint64_t full_pin = (total > cached ? total - cached : 0) +
+                       (uint64_t) std::max<int64_t>(0, lend_slots(8192)) * strata::kernels::cpu::expert_layout().max_blob;
+            pin_mib = (o.resident_budget > 0 ? std::min(o.resident_budget, full_pin) : full_pin) >> 20;
         }
         const uint64_t ram_reserve_mib = strata::core::prefill_ram_reserve_mib(
             std::getenv("STRATA_PREFILL_RAM_RESERVE_MIB"), o.resident_cpu_experts);
@@ -12504,6 +12558,20 @@ int main(int argc, char** argv) {
     // profile's hottest experts the GPU does not hold.  Run on a quiet device (as kvg_ensure's `quiesce`).
     auto kvg_trim = [&](int64_t cells, int64_t hold) -> bool {   // `hold`: the cells a parked conversation could need
         if (!kvg.on || !kvg.from_cache) return true;   // new VRAM only: nothing to hand back to the cache
+#if defined(STRATA_USE_HIP)
+        // #7884 / #10938: on Linux ROCm, unmapping grown K/V chunks and remapping them back into the expert cache
+        // triggers UTCL2 page faults on the next SDMA/shader write. Keep grown K/V chunks mapped by default
+        // (`STRATA_Q4_ELASTIC_KEEP=0` restores hand-back).
+        static const bool hip_keep_kv = strata::core::hip_kv_trim_keep_mapped(
+            true,
+#if defined(_WIN32)
+            true,
+#else
+            false,
+#endif
+            std::getenv("STRATA_Q4_ELASTIC_KEEP"));
+        if (hip_keep_kv) return true;
+#endif
         // #1128: a parked conversation comes back through kvg_ensure's grow, so a K/V that fell to a short request's
         // size is grown again (its experts shuffled again) after every short request in between: the K/V keeps the
         // longest parked conversation's cells while it is parked
@@ -16036,7 +16104,7 @@ int main(int argc, char** argv) {
                             : o.pcie_mode == "dma" || o.pcie_mode == "direct" ? "--pcie-mode dma / direct"
                             : drive.d.plan == nullptr ? "no GPU plan"
                             : drive.d.pcie_num <= 0 ? "no PCIe share"
-                            : src.complement_ready() ? "the resident RAM mode" : nullptr;
+                            : src.complement_ready() && (!adapt_fetch_resident() || !src.can_direct_exchange()) ? "the resident RAM mode" : nullptr;
             if (off != nullptr) {
                 if (strata::core::adapt_fetch_is_default())   // the default of a card with 16 GiB or less, not the user's setting
                     std::fprintf(stderr, "strata serve: STRATA_ADAPT_FETCH=2 (the default for this card) is not used in this run (%s)\n", off);
@@ -16047,14 +16115,61 @@ int main(int argc, char** argv) {
                 drive.d.res_mut = host_res.data();
                 drive.d.in_flight.assign(host_res.size(), 0);
                 drive.d.fetch_avail.assign((size_t) g.n_layers, 0);
+                if (src.complement_ready()) drive.d.fetch_resident_src = &src;
+                drive.d.fetch_log_on = std::getenv("STRATA_ADAPT_FETCH_VERIFY") != nullptr;
                 if (const char* v = std::getenv("STRATA_ADAPT_FETCH_MIN")) drive.d.fetch_min = (float) std::atof(v);
                 if (const char* v = std::getenv("STRATA_ADAPT_FETCH_MARGIN")) drive.d.fetch_margin = (float) std::atof(v);
                 std::fprintf(stderr, "strata serve: STRATA_ADAPT_FETCH=%d: the PCIe share takes each layer's most-routed "
-                                     "misses and admits those routed >= %.2f and %.2f more than a resident one%s\n",
+                                     "misses and admits those routed >= %.2f and %.2f more than a resident one%s%s\n",
                              drive.d.fetch_admit, drive.d.fetch_min, drive.d.fetch_margin,
-                             drive.d.fetch_admit == 2 ? "; the tier's own copies are off" : "");
+                             drive.d.fetch_admit == 2 ? "; the tier's own copies are off" : "",
+                             drive.d.fetch_resident_src != nullptr ? " (resident in-kernel PCIe swap-back)" : "");
             }
         }
+        auto commit_fetch_exchanges = [&]() {
+            if (!drive.d.fetch_exchanges.empty()) {
+                static int64_t ram_checked = 0, ram_bad = 0;
+                for (const auto& fx : drive.d.fetch_exchanges) {
+                    if (!src.commit_direct_exchange(fx.layer, fx.in, fx.out)) {
+                        std::fprintf(stderr, "strata serve: fetch_admit direct exchange failed layer %d in %d out %d\n",
+                                     (int) fx.layer, (int) fx.in, (int) fx.out);
+                    } else if (drive.d.fetch_log_on) {
+                        std::string rerr;
+                        const bool ok = src.verify_resident_against_file(fx.layer, fx.out, rerr);
+                        ++ram_checked;
+                        if (!ok) {
+                            ++ram_bad;
+                            std::fprintf(stderr, "strata serve: FETCH RAM VERIFY layer %d out %d: %s\n",
+                                         (int) fx.layer, (int) fx.out, rerr.c_str());
+                        }
+                    }
+                }
+                drive.d.fetch_exchanges.clear();
+                if (drive.d.fetch_log_on && ram_checked > 0 && (ram_checked & 255) < 32)
+                    std::fprintf(stderr, "strata serve: fetch ram verify: %lld swapped-back RAM blobs checked, %lld differ\n",
+                                 (long long) ram_checked, (long long) ram_bad);
+            }
+            if (drive.d.fetch_log_on && !drive.d.fetch_log.empty()) {
+                static int64_t vram_checked = 0, vram_bad = 0;
+                for (const auto& [idx, slot] : drive.d.fetch_log) {
+                    std::string verr;
+                    const int64_t l = idx / g.n_expert;
+                    const bool same = host_res[(size_t) idx] != slot ||
+                        xcache.verify_slot(slot, srcp->blob_stable(l, idx % g.n_expert), verr,
+                                           (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(l));
+                    ++vram_checked;
+                    if (!same) {
+                        ++vram_bad;
+                        std::fprintf(stderr, "strata serve: FETCH VRAM VERIFY layer %lld expert %lld slot %d: %s\n",
+                                     (long long) l, (long long) (idx % g.n_expert), (int) slot, verr.c_str());
+                    }
+                }
+                drive.d.fetch_log.clear();
+                if (vram_checked > 0 && (vram_checked & 255) < 32)
+                    std::fprintf(stderr, "strata serve: fetch vram verify: %lld admitted VRAM slots checked, %lld differ\n",
+                                 (long long) vram_checked, (long long) vram_bad);
+            }
+        };
         // #477 --expert-profile-save: what the adaptive tier learned, kept across restarts (opt-in; off: `heat` stays
         // empty and nothing below runs).  It needs the adaptive tier's counts and the residency table.
         std::vector<double> heat;
@@ -17365,6 +17480,7 @@ int main(int argc, char** argv) {
                     drive.d.experts = 0;
                     drive.d.failed = false;
                     wok = ver.run(t, wtok.data(), 0, win_pool_fn, win_pool_user, wout.data(), werr) && !drive.d.failed;
+                    if (wok) commit_fetch_exchanges();
                     char wb[48];
                     std::snprintf(wb, sizeof wb, "%s%d:%.0f", wlist.empty() ? "" : " ", t,
                                   std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
@@ -21962,6 +22078,7 @@ int main(int argc, char** argv) {
                         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
                         return false;
                     }
+                    commit_fetch_exchanges();
                     if (nonfinite_hit(ver, "prompt")) {   // (its commit is not needed: the next request reads from 0)
                         e = "non-finite logits (#879)";
                         return false;
@@ -23098,7 +23215,9 @@ int main(int argc, char** argv) {
                 err.clear();
                 const bool win = windows_ok(at, to);
                 if (win && !refill(err)) {
+                    exit_if_gpu_fatal(err);
                     std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
+                    std::fflush(stdout);
                     return 1;
                 }
                 // a read going on in a planned segment gets the loan it was read with (what is left would size
@@ -23106,7 +23225,9 @@ int main(int argc, char** argv) {
                 const int64_t plan_lend = resume_plan.chunk > 0 && at == resume_plan_at && to == resume_plan_end
                                               ? resume_plan.lend : 0;
                 if (!win && !lend(to - at, err, plan_lend)) {
+                    exit_if_gpu_fatal(err);
                     std::printf("ERR lending the prompt path its slots failed: %s\n", err.c_str());
+                    std::fflush(stdout);
                     return 1;
                 }
                 if (win) merge_at = merge_from(at, to);   // (after the refill: the loans are back)
@@ -23137,13 +23258,14 @@ int main(int argc, char** argv) {
                 }
                 if (!sp_ok) {
                     if (yielded_at < 0 && (batch_fatal || !stop_req.load())) {
+                        exit_if_gpu_fatal(err);
                         std::fprintf(stderr, "strata serve: %s\n", err.c_str());
                         std::printf("ERR %s\n", err.c_str());
+                        std::fflush(stdout);
+                        std::fflush(stderr);
                         // #224: a CUDA fault (an illegal address) poisons the context for the whole process, and
                         // unwinding the destructors on it could hang until the 60 s watchdog: leave at once
                         if (cudaPeekAtLastError() != cudaSuccess) {
-                            std::fflush(stdout);
-                            std::fflush(stderr);
                             std::_Exit(1);
                         }
                         return 1;
@@ -24204,6 +24326,15 @@ int main(int argc, char** argv) {
                 int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                 float pp[strata::core::Dflash2Drafter::kDrafts];
                 const float* tp = df2_win_taps(a_ + 1, err);
+                // #10462 STRATA_PLE_BONUS_EARLY=1: the bonus token's PLE rows depend only on committed tokens, so issue
+                // them before the draft (~2.6 ms earlier); the read-ahead after the draft deduplicates the key.
+                static const bool ple_bonus_early = [] { const char* v = std::getenv("STRATA_PLE_BONUS_EARLY"); return v != nullptr && std::atoi(v) != 0; }();
+                if (ple_bonus_early && ss.ple.ready() && ss.ple.table != nullptr) {
+                    int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
+                    uint32_t rows16[strata::kernels::PLE_N_HEADS];
+                    strata::kernels::ngram_rows(&outv[(size_t) a_], prev, 1, ss.ple.consts, rows16);
+                    ss.ple.table->prefetch_rows(rows16);
+                }
                 if (tp == nullptr || !df2.draft(tp, a_ + 1, p, outv[(size_t) a_], dd, pp, err)) return false;
                 for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                 if (ss.ple.ready() && ss.ple.table != nullptr) {   // the PLE rows of the next window's tokens, read ahead (as the MTP's draft does)
@@ -24603,6 +24734,7 @@ int main(int argc, char** argv) {
                     std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                     return 1;
                 }
+                commit_fetch_exchanges();
                 if (aflipped) apply_pending(true);   // 0.1.43: every layer's copies were waited for in the window; the bookkeeping now
                 // Diagnostics (as in generate): STRATA_DUMP_FIRST_LOGITS=<path> writes the logits of each request's first
                 // window to <path>.<n>, so the prompt paths (a peer card's share, a split) can be compared by KL
@@ -26291,7 +26423,7 @@ int main(int argc, char** argv) {
                             : o.pcie_mode == "dma" || o.pcie_mode == "direct" ? "--pcie-mode dma / direct"
                             : drive.d.plan == nullptr ? "no GPU plan"
                             : drive.d.pcie_num <= 0 ? "no PCIe share"
-                            : src.complement_ready() ? "the resident RAM mode" : nullptr;
+                            : src.complement_ready() && (!adapt_fetch_resident() || !src.can_direct_exchange()) ? "the resident RAM mode" : nullptr;
             if (off != nullptr) {
                 if (strata::core::adapt_fetch_is_default())
                     std::fprintf(stderr, "strata generate: STRATA_ADAPT_FETCH=2 (the default for this card) is not used in this run (%s)\n", off);
@@ -26302,13 +26434,15 @@ int main(int argc, char** argv) {
                 drive.d.res_mut = host_res.data();
                 drive.d.in_flight.assign(host_res.size(), 0);
                 drive.d.fetch_avail.assign((size_t) g.n_layers, 0);
+                if (src.complement_ready()) drive.d.fetch_resident_src = &src;
                 if (const char* v = std::getenv("STRATA_ADAPT_FETCH_MIN")) drive.d.fetch_min = (float) std::atof(v);
                 if (const char* v = std::getenv("STRATA_ADAPT_FETCH_MARGIN")) drive.d.fetch_margin = (float) std::atof(v);
                 drive.d.fetch_log_on = std::getenv("STRATA_ADAPT_FETCH_VERIFY") != nullptr;
                 std::fprintf(stderr, "strata generate: STRATA_ADAPT_FETCH=%d: the PCIe share takes each layer's most-routed "
-                                     "misses and admits those routed >= %.2f and %.2f more than a resident one%s\n",
+                                     "misses and admits those routed >= %.2f and %.2f more than a resident one%s%s\n",
                              drive.d.fetch_admit, drive.d.fetch_min, drive.d.fetch_margin,
-                             drive.d.fetch_admit == 2 ? "; the tier's own copies are off" : "");
+                             drive.d.fetch_admit == 2 ? "; the tier's own copies are off" : "",
+                             drive.d.fetch_resident_src != nullptr ? " (resident in-kernel PCIe swap-back)" : "");
             }
         }
         // before every window: the device's table follows the host's (the tier's evictions while its copies are in
@@ -26955,6 +27089,28 @@ int main(int argc, char** argv) {
                 }
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                 return 1;
+            }
+            if (!drive.d.fetch_exchanges.empty()) {
+                static int64_t ram_checked = 0, ram_bad = 0;
+                for (const auto& fx : drive.d.fetch_exchanges) {
+                    if (!src.commit_direct_exchange(fx.layer, fx.in, fx.out)) {
+                        std::fprintf(stderr, "strata generate: fetch_admit direct exchange failed layer %d in %d out %d\n",
+                                     (int) fx.layer, (int) fx.in, (int) fx.out);
+                    } else if (drive.d.fetch_log_on) {
+                        std::string rerr;
+                        const bool ok = src.verify_resident_against_file(fx.layer, fx.out, rerr);
+                        ++ram_checked;
+                        if (!ok) {
+                            ++ram_bad;
+                            std::fprintf(stderr, "strata generate: FETCH RAM VERIFY layer %d out %d: %s\n",
+                                         (int) fx.layer, (int) fx.out, rerr.c_str());
+                        }
+                    }
+                }
+                drive.d.fetch_exchanges.clear();
+                if (drive.d.fetch_log_on && ram_checked > 0 && (ram_checked & 255) < 32)
+                    std::fprintf(stderr, "strata generate: fetch ram verify: %lld swapped-back RAM blobs checked, %lld differ\n",
+                                 (long long) ram_checked, (long long) ram_bad);
             }
             if (drive.d.failed) {
                 std::fprintf(stderr, "strata generate: the expert pool failed at layer %lld expert %lld: %s\n",

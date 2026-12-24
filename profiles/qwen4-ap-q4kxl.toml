@@ -1,0 +1,72 @@
+# agentionai Qwen4-35B-A3B AP-Q4_K_XL-noPLE (18.12 GiB uniform Q4_K/Q5_K experts + 0.72 GiB dense, KL 0.0364)
+# + shared Q8_0 PLE in RAM (20.27 GiB) + alesha-pro cvec (L1..39) + agentionai DFlash2-Agent (hybrid) / blk.40 MTP + CPU vision
+name = "qwen4-ap-q4kxl"
+description = "Qwen4-35B-A3B AP-Q4_K_XL + Q8_0 PLE in RAM (High-Precision 4-bit Desktop + Max, KL 0.0364)"
+engine = "qwen4"
+family = "qwen4"
+model_name = "qwen4-35b-a3b-ap-q4kxl"
+modes = ["desktop", "max"]
+trained_context = 1048576
+reasoning_loop_recovery = "recover"
+
+native = "${WLLM_DATA_DIR}/models/qwen4-35b-a3b/AP-Q4_K_XL/Qwen4-35B-A3B-AP-Q4_K_XL-trunk40.gguf"
+pack_dir = "${WLLM_DATA_DIR}/packs/qwen4-35b-a3b-ap-q4kxl"
+ple_gguf = "${WLLM_DATA_DIR}/models/qwen4-35b-a3b/ngram-Q8_0.gguf"
+expert_profile = "terminal/data/qwen4_strp_ranks.bin"
+hipblaslt_table = "tuning/gfx1101-q4lite-hipblaslt-100401.txt"
+vision_mmproj = "${WLLM_DATA_DIR}/models/qwen4-35b-a3b/mmproj-Qwen4-35B-A3B-BF16.gguf"
+
+[drafter]
+# Baked winner: agentionai DFlash2-Agent hybrid-selq4 (393 MiB VRAM w/ Q4 head; +9% std med, +19% agent mean, +61..63% tool calls, +11.6% @ 26.1K).
+# Stock RadixArk override: --draft-model ${WLLM_DATA_DIR}/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack
+mode = "dflash2"
+mtp_dir = "${WLLM_DATA_DIR}/packs/qwen4-35b-a3b-ap-q4kxl/mtp-rt"
+model = "${WLLM_DATA_DIR}/dflash2/qwen4-35b-a3b-dflash2-agent.hybrid-selq4.pack"
+vocab = "terminal/data/draft_vocab.bin"
+tap = "block-input"
+fallback = "none"
+spec = 6
+draft_conf = 0.35
+mtp_spec = 4
+mtp_draft_conf = 0.50
+
+[cvec]
+file = "${WLLM_DATA_DIR}/models/cvec/qwen4-35b-a3b-cvec-nht.gguf"
+scale = 1.0
+layer_range = "1,39"
+mode = "project"
+dir = "per-layer"
+default_desktop = true
+default_max = true
+
+[sampling_defaults]
+presence_penalty = 0.0
+
+[env]
+# Verified P3 winners for offloaded uniform Q4_K/Q5_K (~50% Desk / ~61% Max VRAM, 92-97% hit rate)
+STRATA_ADAPT_FETCH = "2"
+STRATA_ADAPT_FETCH_RESIDENT = "1"
+STRATA_GU_NT512 = "1"
+STRATA_SH_STREAM = "1"
+
+[desktop]
+context = 262144
+kv = "int8"
+kv_resident = 20480
+vram_reserve_mib = 2048
+prefill = 8192
+pcie_frac = 0.25
+conv_cache_mib = 1024
+memguard_mib = 2500
+min_avail_mmap_mib = 28000
+
+[max]
+# 256K default; pass --context 1048576 when 1M context is needed (native 1M trained context; no YaRN scaling).
+context = 262144
+kv = "int8"
+kv_resident = 20480
+vram_reserve_mib = 256
+prefill = 8192
+pcie_frac = 0.25
+conv_cache_mib = 1792
+memguard_mib = 1500

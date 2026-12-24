@@ -1,253 +1,178 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
-    <img src="app/host/public/brand/strata-lockup-light.svg" alt="Strata" width="340">
-  </picture>
-</p>
+# my-strata — Local AI Stack for `white`
 
-<h3 align="center">Run powerful AI on your own computer.</h3>
-<p align="center">Chat, code and work with images, locally.</p>
+A stripped-down, single-PC fork of [Strata](https://github.com/Niko1221/Strata) built with one goal: **squeeze the best possible speed and quality out of my targeted local AI models on one exact machine (`white`), with zero flag clutter.**
 
-<p align="center">
-  <a href="#models">Models</a> · <a href="#install"><b>Install</b></a> ·
-  <a href="#hardware">Hardware</a> · <a href="#tools">Tools</a> ·
-  <a href="#help">Help</a> · <a href="#support-strata">Support</a>
-</p>
+Rather than carrying multi-OS, multi-vendor, and multi-GPU complexity, everything irrelevant to this PC is removed, upstream Strata improvements and community research optimizations are cherry-picked and tested directly on this hardware, and every proven winner is baked in by default so starting a model is one short command.
 
-<p align="center">
-  <a href="https://github.com/Niko1221/Strata/releases/latest"><img src="https://img.shields.io/github/v/release/Niko1221/Strata?label=download&color=0ab887" alt="Download Strata"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/Niko1221/Strata" alt="MIT license"></a>
-  <a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor-EA4AAA?logo=githubsponsors&logoColor=fff" alt="Sponsor Strata on GitHub Sponsors"></a>
-  <a href="https://buymeacoffee.com/strataengine"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?logo=buymeacoffee&logoColor=000" alt="Support Strata on Buy Me a Coffee"></a>
-</p>
+### Exact Target Hardware (`white`)
+- **GPU:** AMD Radeon RX 7800 XT (16 GB VRAM, RDNA 3 / `gfx1101`, ROCm 7.14.1, PCIe Gen3 x16)
+- **CPU:** AMD Ryzen 7 5700X (8 cores / 16 threads, Zen 3, AVX2)
+- **Memory:** 64 GB DDR4-3200 RAM (`62.7 GiB` usable, **no swap**)
+- **Storage & OS:** PCIe NVMe SSD, Arch Linux (`linux-cachyos`), Hyprland desktop
 
-<p align="center"><sub><b>English</b> · <a href="docs/lang/README.zh-CN.md">简体中文</a> · <a href="docs/lang/README.ja.md">日本語</a> · <a href="docs/lang/README.de.md">Deutsch</a> · <a href="docs/lang/README.fr.md">Français</a> · <a href="docs/lang/README.es.md">Español</a> · <a href="docs/lang/README.pt-BR.md">Português</a> · <a href="docs/lang/README.pl.md">Polski</a></sub></p>
+### Targeted Models
+- **Qwen4-35B-A3B** *(everyday workhorse, coding/agent specialist, native 1M context, optional vision)*:
+  - `qwen4` — ultra-fast compact 3-bit build (`qwen4-iq3xxs`)
+  - `qwen4-4bit` — higher-precision 4-bit build (`qwen4-ap-q4kxl`)
+- **Qwen3.8-Flash-Next** *(larger 125B deep-reasoning specialist, 256K context, optional vision)*:
+  - `flash-gyro-l` — highest-intelligence Desktop reasoning
+  - `flash-iq3s` *(and `flash-iq3s-abliterated`)* — faster Flash-Next on Desktop or Max Mode
+  - `flash-ud-iq4xs` *(and `flash-ud-iq4xs-unsloth`)* — highest-precision 4-bit Flash-Next (Max Mode only)
 
-**Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
+---
 
-## Models
+## Quickstart: How to Run a Model
 
-We recommend **ISTA-DASLab first**, then **Unsloth** and other providers, where a compatible model fits.
+There are two ways to run a model depending on whether you are using your desktop at the same time:
 
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b></summary>
+- **Desktop Mode (`wllm desktop ...`):** Use this while logged into your normal Hyprland desktop. It holds back graphics memory and RAM so your browser, editor, and apps stay smooth and protected against running out of memory.
+- **Max Mode (`wllm up ...`):** Dedicated AI mode for maximum speed and the largest 4-bit Flash-Next model. Log out of your desktop session first, then SSH in and stop your display manager (e.g., `sudo systemctl stop greetd` / `sddm` / `gdm`). `wllm up` checks this automatically and won't start while the desktop is running.
 
-| Pack | Size | Made for |
-| --- | --- | --- |
-| **Strata Compact** | 11.49 GB | 12 GiB graphics card |
-| **Strata Balanced** | 22.64 GB | 24 GiB graphics card |
-| **Strata Ultra** | 28.08 GB | 32 GiB graphics card |
+### First-Time Local Setup
+Copy [`.wllm-local.env.example`](.wllm-local.env.example) to `.wllm-local.env` (gitignored) and point `WLLM_DATA_DIR` at your models/packs directory and `ROCM_PATH` at your ROCm install (default `/opt/rocm`). For LAN serving without `--local`, set `WLLM_API_KEY` or save your key in `~/.config/wllm/api_key` (`chmod 600`).
 
-**Unsloth:** UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS.
+```bash
+cd my-strata
 
-Every pack starts on a 6 GiB graphics card or a Mac with 16 GiB, and runs faster with more memory.
+# Recommended daily driver (fast, leaves ~42 GB RAM free on Desktop)
+./bin/wllm desktop qwen4
 
-[Strata packs on Hugging Face](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata)
+# Other common starts:
+./bin/wllm desktop qwen4-4bit         # Higher-precision 4-bit Qwen4 on Desktop
+./bin/wllm desktop flash-gyro-l       # Best Desktop reasoning (same as bare `./bin/wllm desktop`)
+./bin/wllm desktop flash-iq3s         # Faster Flash-Next on Desktop
 
-</details>
+# Max Mode (logged out + display manager stopped only):
+./bin/wllm up qwen4                   # Qwen4 100% on GPU (256K; add `--context 1048576` for 1M)
+./bin/wllm up flash-ud-iq4xs          # Highest-precision Flash-Next (same as bare `./bin/wllm up`)
+./bin/wllm up flash-iq3s              # Fastest Flash-Next (Max Mode)
 
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.8-Flash-Next</b></summary>
-
-| Provider | Choices |
-| --- | --- |
-| **ISTA-DASLab · recommended** | Q2\_0, IQ2\_XS, IQ3\_XXS, IQ3\_S. [Coder: IQ1\_M](docs/MODELS.md#coder) for coding. |
-| **Unsloth** | UD-IQ4\_XS, UD-Q4\_K\_XL, UD-Q5\_K\_XL, UD-Q6\_K\_XL, Q8\_0 |
-| **Gyro · agentionai** | [Gyro-S, Gyro-M](https://huggingface.co/agentionai/Qwen3.8-Flash-Next-Gyro-GGUF). Lower memory use but slower. |
-| **Other options** | [Swift 1.5](docs/MODELS.md#swift-15), [NVFP4](docs/NVFP4.md), [OrcaRouter](docs/ORCA.md) |
-
-[Compare sizes, memory needs and compatibility](docs/MODELS.md).
-
-</details>
-
-<details>
-<summary><img src="docs/media/models/hunyuan.svg" width="22" alt="" align="middle"> &nbsp;<b>Tencent Hy4-Flash</b></summary>
-
-| Pack | Your RAM | Graphics card |
-| --- | --- | --- |
-| **SQ-64** | 64 GiB | 8, 12 or 16 GiB |
-| **SQ-96** | 96 GiB | 8 or 12 GiB |
-| **SQ-128** | 128 GiB | 8 or 12 GiB |
-
-The number in the name is the RAM the pack is made for.
-
-[Hy4-Flash packs on Hugging Face](https://huggingface.co/strata-engine/Hy4-Flash-Strata)
-
-</details>
-
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.6-35B-A3B · Ornith-1.5-35B-A3B</b></summary>
-
-**Unsloth:** UD-Q4_K_XL, UD-Q6_K_XL, Q8_0. These are the currently documented packs for this model.
-
-**Ornith AI (MIT):** Q4_K_M, Q5_K_M, Q6_K, Q8_0. The same architecture and engine path as Qwen3.6-35B-A3B. Catalog entry from eSPiYa's patch.
-
-[Model guide and compatibility](docs/QWEN36.md) · [Ornith sizes and setup](docs/MODELS.md#ornith-15-35b-a3b)
-
-</details>
-
-<details>
-<summary><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/models/thinking-machines-white.png"><img src="docs/media/models/thinking-machines.png" height="22" alt="Thinking Machines" align="middle"></picture> &nbsp;<b>Inkling 2 Mini</b></summary>
-
-| Provider | Choices |
-| --- | --- |
-| **Strata** | SQ-20 (19.37 GB), SQ-15 (14.35 GB), SQ-10 (10.47 GB) |
-| **GSQ-RCO** | IQ3\_S (11.43 GB) |
-| **Unsloth** | UD-Q4\_K\_XL (17.63 GB) |
-
-SQ-20 is made for a 24 GiB graphics card, SQ-15 for 16 GiB and SQ-10 for 12 GiB. A 4 GiB card is enough to start.
-
-[Strata packs on Hugging Face](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) · [GSQ-RCO GGUF file](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) · [Unsloth GGUF files](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)
-
-</details>
-
-<a id="the-other-sizes"></a>
-
-Not sure what fits? [Choose a model for your computer](docs/MODELS.md#pick-by-memory).
-
-## Install
-
-<a id="option-a-the-strata-app"></a>
-
-### Desktop app
-
-**[Download Strata for Windows, Linux or Mac →](https://github.com/Niko1221/Strata/releases/latest)**
-
-Install the app, choose a model, and start chatting. There is one installer for each system. On first start the app
-downloads the engine for your graphics card. [Help with the installer](docs/INSTALL.md#the-app).
-
-<sub>Files: `Strata-0.2.29-windows-x64-setup.exe` · `Strata-0.2.29-linux-x86_64.AppImage` · `Strata-0.2.28-macos-arm64.dmg`</sub>
-
-<p align="center">
-  <img src="docs/media/app-chat.png" width="900" alt="Strata desktop app with a chat and live code preview side by side">
-  <br><sub>Chat, files and a live preview in one window.</sub>
-</p>
-
-<a id="option-b-the-terminal-one-line"></a>
-
-### Terminal app
-
-Prefer the terminal? Install Strata, then run **`strata launch`**.
-
-<details open>
-<summary><b>Install commands</b></summary>
-
-**Linux / Mac**
-
-```sh
-curl -fsSL --connect-timeout 15 --max-time 120 https://github.com/Niko1221/Strata/releases/latest/download/install.sh -o install.sh && sh install.sh
+# Everyday controls:
+./bin/wllm status                     # Check which model is running + GPU/RAM usage
+./bin/wllm profiles                   # List all 7 profiles and confirm model files are ready
+./bin/wllm logs -f                    # Watch live server logs
+./bin/wllm down                       # Stop the model and cleanly free memory
 ```
 
-**Windows PowerShell**
+### Connecting Apps & Agents
+Every model serves on **port `8095`** using standard **OpenAI** (`/v1/chat/completions`) and **Anthropic** (`/v1/messages`) endpoints, protected by a LAN API key (`./bin/wllm show-key` prints it; pass `--local` for localhost-only without a key). OpenAI/Anthropic-compatible coding agents, monitoring tools (`/health`, `/metrics`), and other devices on your local network connect to `http://<host-ip>:8095` without changing client settings when you switch models.
 
-```powershell
-irm -TimeoutSec 120 https://github.com/Niko1221/Strata/releases/latest/download/install.ps1 | iex
+---
+
+## What the Default Settings Do
+
+When you run a command like `./bin/wllm desktop qwen4` with no extra flags, everything below is already turned on and tuned for `white`:
+
+- **Hardware tuning is baked in:** All RX 7800 XT GPU and Ryzen 5700X CPU speedups are built into the engine automatically — no environment variables or manual tuning needed.
+- **Speculative drafting is on (`DFlash2`):** A tiny helper model predicts several words ahead and the main model verifies them in one step. On Qwen4, it uses an agent-tuned drafter (`DFlash2-Agent`) that massively speeds up coding and tool calls with **zero loss in answer quality** (only exact target tokens are accepted).
+- **256K context window (`262,144` tokens):** Large enough for full multi-file codebases and long conversations, while keeping Qwen4 fitting 100% inside GPU memory in Max Mode. (Qwen4 can stretch to 1 million tokens anytime with one flag.)
+- **Desktop & memory protection:** Because `white` has no swap, Desktop Mode reserves `2 GB` of GPU memory for Qwen4 (`3 GB` for Flash-Next), caps RAM usage on large models, runs a memory safety watchdog (`wllm-memguard`), and flushes file caches cleanly when you run `wllm down` so switching models stays smooth.
+- **Text-only by default (Vision off):** Keeps ~1 GB of RAM free unless you ask for image reading.
+- **Refusal-reduction filter (`cvec`) on by default** for both Qwen4 profiles and non-abliterated Desktop Flash-Next (`flash-gyro-l`, `flash-iq3s`): reduces unnecessary refusals at runtime without degrading coding or reasoning quality.
+- **Clean output guards:** Qwen4 sets `presence_penalty = 0` to prevent stray non-English character leaks, and every profile includes loop recovery so long thinking traces don't get stuck repeating themselves.
+
+---
+
+## Most Useful Flags & Everyday Recipes
+
+You rarely need flags, but these cover almost every real-world adjustment. *(For the full list of advanced, benchmarking, and debugging flags, see [docs/REFERENCE.md](docs/REFERENCE.md).)*
+
+| Flag | What It Does | Effect on Speed, Memory & Quality |
+|---|---|---|
+| **`--vision`** | Turns on image reading (screenshots, UI mockups, charts, diagrams, OCR). | Runs on CPU (**0 GPU memory**), uses ~1 GB RAM, takes ~1 s per image on Qwen4 (~4–5 s on Flash-Next). Text speed and quality are unchanged. |
+| **`--context 1048576`** | Expands Qwen4 to its **native 1-million-token context** (massive repos, huge logs, whole books). | Uses ~8 GB extra RAM (~34 GB still free on Desktop). Slightly lowers Qwen4's GPU cache headroom at 1M, still very fast. *Use on Qwen4 only — keep Flash-Next at 256K.* |
+| **`--vram-reserve N`** | Sets how much GPU memory (in MiB) stays free for your desktop (default `2048` on Qwen4, `3072` on Flash-Next). | Raise to `3072` or `4096` if gaming, watching hardware-accelerated video, or running heavy browser tabs alongside AI (slight speed dip for smoother desktop). Never set below `2048` on Desktop. |
+| **`--no-cvec`** / **`--cvec`** | Turns the runtime refusal-reduction filter off (for stock model behavior) or forces it on. | Virtually zero effect on speed or memory; does not change weights. |
+| **`--drafter mtp`** | Switches Qwen4's speed helper from the default agent-tuned drafter to Qwen4's built-in predictor. | Same exact answer quality; slightly better suited to pure creative/long-form prose, while the default drafter is much faster for coding and tool calls. |
+| **`--mmap`** | Emergency low-RAM fallback for Flash-Next on Desktop (lets Linux manage memory instead of locking ~40 GB up front). | Noticeably slower, so only use it if you already have heavy apps open and don't want to close them. (Triggers automatically if free RAM is too low.) |
+| **`--local`** / **`--port N`** | `--local` restricts access to this PC only (`127.0.0.1`, no API key needed); `--port` picks another port (default `8095`). | No effect on speed or quality. |
+
+### Handy Copy-Paste Combos
+
+```bash
+# 1. Everyday coding, chat & agent work (fastest, ~42 GB RAM free)
+./bin/wllm desktop qwen4
+
+# 2. Reading screenshots, diagrams, or huge codebases/logs (Desktop, ~34 GB RAM free)
+./bin/wllm desktop qwen4 --vision --context 1048576
+
+# 3. Careful code reviews & precision-sensitive edits on Desktop (~35 GB RAM free)
+./bin/wllm desktop qwen4-4bit
+
+# 4. Hard debugging, architecture & sysadmin on Desktop (~11 GB RAM free)
+./bin/wllm desktop flash-gyro-l
+
+# 5. Playing video/games or heavy multitasking while keeping Qwen4 running
+./bin/wllm desktop qwen4 --vram-reserve 3072
 ```
 
-On Windows, open a new terminal afterwards. Then:
+*(More specialized combos — like freeing an extra 20 GB of RAM on Qwen4, swapping to the stock RadixArk prose drafter, or running bit-exact parity checks — live in [docs/REFERENCE.md](docs/REFERENCE.md#4-advanced-and-technical-recipes).)*
 
-```sh
-strata launch
-```
+---
 
-Follow the prompts to download and start a model. [Terminal guide](docs/TERMINAL_LAUNCH.md).
+## Which Model & Mode to Use (Best Use Cases)
 
-</details>
+The two model families complement each other rather than one strictly replacing the other:
 
-<p align="center">
-  <img src="docs/media/terminal-monitor.png" width="900" alt="Strata terminal app showing model activity, speed, memory and recent requests">
-  <br><sub>Watch your model and hardware while it runs.</sub>
-</p>
+- **Qwen4-35B-A3B** is **3–4× faster**, leaves **35–42 GB of RAM free**, handles **1M-token contexts**, reads images in ~1 second, and beats Flash-Next on multi-file software engineering (`DeepSWE`, `NL2Repo`, `Aider Polyglot`) and task automation. Its only tradeoff is slightly longer thinking traces and slightly lower scores on the hardest competition-style algorithms and graduate science.
+- **Qwen3.8-Flash-Next** is a much larger 125B model that stays noticeably stronger on **hard algorithmic coding** (`FrontierCode`), **terminal & sysadmin tasks** (`Terminal Bench`), **graduate-level math/science** (`GPQA`), and gives **tighter, more concise reasoning**. The tradeoff is slower speed and much heavier RAM usage.
 
-<a id="build-from-source"></a>
+### Quick Pick by Task
 
-[Build from source](docs/SOURCE_INSTALL.md) · [Docker](docs/DOCKER.md) · [Full install guide](docs/INSTALL.md)
+| What You're Doing | Best Pick (Desktop) | Upgrade Pick (Logged-Out Max Mode) |
+|---|---|---|
+| **Writing code, building features & multi-file edits** | `wllm desktop qwen4` | `wllm up qwen4` *(100% on GPU)* |
+| **Reviewing source code & catching subtle bugs** | `wllm desktop qwen4-4bit` *(or `flash-gyro-l` for deep architectural reviews)* | `wllm up flash-ud-iq4xs` |
+| **Administering a machine, shell commands & diagnosing system issues** | `wllm desktop flash-gyro-l` *(strongest sysadmin reasoning)* — or `qwen4` for fast routine commands | `wllm up flash-ud-iq4xs` *(or `flash-iq3s` for faster turnaround)* |
+| **Inspecting massive logs, whole repos, or giant docs** | `wllm desktop qwen4 --context 1048576` | `wllm up qwen4 --context 1048576` |
+| **Researching online & running autonomous coding agents** | `wllm desktop qwen4` *(fastest tool-calling loop)* — or `qwen4-4bit` | `wllm up qwen4` |
+| **Reading screenshots, UI mockups, charts & OCR** | `wllm desktop qwen4 --vision` *(~1 s/image, 0 VRAM)* | `wllm up qwen4 --vision` |
+| **Hard algorithms, tricky math/science, or when Qwen4 gets stuck** | `wllm desktop flash-gyro-l` | `wllm up flash-ud-iq4xs` |
 
-<a id="what-you-need"></a>
+### All 7 Profiles at a Glance
 
-## Hardware
+| Profile (`shortcut`) | Modes | What It Is & When to Pick It |
+|---|---|---|
+| **`qwen4-iq3xxs`** (`qwen4`) | Desktop & Max | **Default everyday workhorse.** Compact 3-bit Qwen4 that matches full-precision benchmarks while running almost entirely on the GPU. Best for daily coding, agents, web research, vision, and 1M-token contexts. |
+| **`qwen4-ap-q4kxl`** (`qwen4-4bit`) | Desktop & Max | **High-precision 4-bit Qwen4.** Same features and 1M context as `qwen4`, with near-lossless 4-bit weights. Reach for this on careful code reviews, strict structured outputs, or subtle bug hunts while staying >140 tok/s on Desktop. |
+| **`flash-gyro-l`** (`gyro`) | Desktop | **Smartest Desktop reasoning model** *(bare `wllm desktop` default)*. Best Desktop choice for hard debugging, system administration, architecture, and concise reasoning traces. |
+| **`flash-iq3s`** (`iq3s`, `base`) | Desktop & Max | **Faster Flash-Next.** About 35% faster than `flash-gyro-l` on Desktop and nearly 80 tok/s in Max Mode. Good middle ground when you want Flash-Next's brain with quicker replies. |
+| **`flash-iq3s-abliterated`** (`abliterated`) | Desktop & Max | Same speed and memory as `flash-iq3s`, using pre-abliterated weights (`cvec` off by default). |
+| **`flash-ud-iq4xs`** (`ud`) | Max only | **Peak-precision Flash-Next** *(bare `wllm up` default)*. 4-bit abliterated 125B model — too big to share RAM with a running desktop, so reserved for logged-out Max Mode when maximum intelligence matters most. |
+| **`flash-ud-iq4xs-unsloth`** (`unsloth`) | Max only | Same speed and memory as `flash-ud-iq4xs`, using the stock Unsloth weights instead of abliterated ones. |
 
-| Supported hardware | Guide |
-| --- | --- |
-| **NVIDIA GeForce RTX 20 / 30 / 40 / 50 series** | [NVIDIA setup](docs/INSTALL.md#what-you-need) |
-| **AMD Radeon RX 7700 / 7800 / 7900, RX 9060 / 9070, AI PRO R9700** | [AMD setup](docs/AMD_HIP.md) |
-| **AMD Radeon RX 6800 / 6900 · experimental** | [RX 6000 setup](docs/AMD_HIP.md#rdna2-gfx1030) |
-| **Intel Arc · Linux** | [Intel setup](docs/INTEL_ARC.md) |
-| **Apple Silicon · M1 or newer** | [Mac setup](docs/MAC.md) |
-| **AMD Ryzen AI Max · Strix Halo** | [Strix Halo setup](docs/STRIX_HALO.md) |
-| **NVIDIA DGX Spark · Linux** | [DGX Spark setup](docs/DGX_SPARK_LINUX.md) |
+---
 
-<a id="using-it"></a>
+## Current Measured Speeds on `white`
 
-## Tools
+Two numbers matter when judging feel:
+- **Writing speed (`tok/s` — tokens per second):** How fast answers stream back (`~1 token ≈ ¾ of a word`). Around `45–60 tok/s` is already faster than comfortable reading speed; `140–260 tok/s` feels almost instant.
+- **Reading speed (`ppts` — prompt tokens per second):** How fast the model digests files, code, or logs you give it. At `4,000 ppts`, reading a `26,000`-token code dump takes ~6.5 seconds.
 
-**Claude Code · Codex CLI · OpenCode · oh-my-pi · pi.dev · Hermes Agent · OpenClaw**, and more through the OpenAI- and Anthropic-compatible APIs.
+| Profile & Mode | Typical Writing (`tok/s`) | Coding / Agent Writing (`tok/s`) | Reading Speed (`5K–26K+` `ppts`) | Deep Context Writing (`tok/s`) | RAM Left Free |
+|---|---:|---:|---:|---:|---:|
+| **`qwen4`** — Desktop | **183** *(159 prose)* | **236** code *(pk 261)* · **254** agent *(260–268 tools)* | **3,600 – 4,100** | **241** @ `26K` · **182** @ `77K` | **~42 GB** *(~34 GB @ 1M)* |
+| **`qwen4`** — Max `256K` *(all-GPU)* | **191** *(167 prose)* | **242** code *(pk 264)* | **3,670 – 4,230** | **223** @ `26K` · **196** @ `77K` | **~42 GB** |
+| **`qwen4`** — Max `1M` \* | **186** *(159 prose)* | **235** code *(pk 270)* | **3,320 – 4,015** *(3,470 @ 261K)* | **207** @ `26K` · **116** @ `261K` | **~34 GB** |
+| **`qwen4-4bit`** — Desktop | **144** *(128 prose)* | **162** code *(pk 172)* · **168** agent *(168–200 tools)* | **3,340 – 3,880** | **144** @ `26K` | **~35 GB** |
+| **`qwen4-4bit`** — Max | **145 – 146** *(130–132 prose)* | **165 – 168** code *(pk 183)* | **3,560 – 4,070** | **140 – 156** @ `26K` · **97** @ `77K` | **~36 GB** |
+| **`flash-gyro-l`** — Desktop | **47 – 49** *(46–47 prose)* | **58 – 59** code *(pk 61)* | **1,040 – 1,410** | **38** @ `26K` | **~11 GB** |
+| **`flash-iq3s`** — Desktop | **64** *(60 prose)* | **73** code *(pk 77)* | **930 – 1,790** | **43** @ `26K` | **~11 GB** |
+| **`flash-iq3s`** — Max | **80** *(76 prose)* | **93** code *(pk 96)* | **1,680 – 2,160** | **50** @ `26K` · **46 – 48** @ `77K` | **~4.7 – 5.1 GB** |
+| **`flash-ud-iq4xs`** — Max only | **61** *(60 prose)* | **72** code *(pk 74)* | **810 – 1,715** | **43** @ `26K` · **34 – 35** @ `102K+` | **~2.3 – 3.9 GB** |
 
-Run **`strata connect`** to see setup instructions for your tool. [Connection guide](docs/TERMINAL_LAUNCH.md#connect-your-apps-strata-connect).
+*\* `qwen4` Max `1M` was measured before switching the default drafter to `DFlash2-Agent`; all Desktop and Max `256K` rows reflect the current `DFlash2-Agent` default (`flash-iq3s-abliterated` matches `flash-iq3s`, and `flash-ud-iq4xs-unsloth` matches `flash-ud-iq4xs`). Image encoding with `--vision` takes `~1.0 s` on Qwen4 and `~4.2–4.8 s` on Flash-Next (`0` VRAM).*
 
-<a id="guides"></a>
-<a id="how-fast-is-it"></a>
-<a id="how-does-it-work"></a>
-<a id="something-went-wrong"></a>
+---
 
-## Help
+## Where to Go for More Detail
 
-[All guides](docs) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Report a bug](https://github.com/Niko1221/Strata/issues/new/choose) ·
-[Benchmarks](docs/COMMUNITY_BENCHMARKS.md) · [How it works](docs/HOW_IT_WORKS.md) · [Contribute](.github/CONTRIBUTING.md)
+Everything technical, historical, or developer-focused lives in separate files so this README stays easy to scan:
 
-## Sponsors of Strata
-
-<!-- Sponsor logos: one centred row with room for five, each 130 px wide. Add the next sponsor after Olares, with &nbsp;&nbsp;&nbsp;&nbsp; between two logos. -->
-<p align="center">
-  <a href="https://heylinger.com"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/sponsors/linger-logo-white.svg"><img src="docs/media/sponsors/linger-logo-color.svg" alt="Linger" title="Linger" width="130" align="middle"></picture></a>
-  &nbsp;&nbsp;&nbsp;&nbsp;
-  <a href="https://www.olares.com/one"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/sponsors/olares-logo-white.svg"><img src="docs/media/sponsors/olares-logo-color.svg" alt="Olares" title="Olares" width="130" align="middle"></picture></a>
-</p>
-
-## Support Strata
-
-**Help keep local AI open to everyone.** A GitHub sponsorship or a coffee helps fund development and testing on more hardware.
-
-<a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor_on_GitHub-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="GitHub Sponsors: sponsor Strata" height="48"></a>
-<a href="https://buymeacoffee.com/strataengine"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee: support Strata" height="48"></a>
-
-### Loyal supporters
-
-Thank you to everyone who supports Strata.
-
-<!-- supporters:start (generated from the public GitHub sponsors: one row per level, the biggest supporters first and largest; private sponsors are not listed) -->
-<a href="https://github.com/codeconduit-official"><img src="https://images.weserv.nl/?url=github.com/codeconduit-official.png&w=240&h=240&fit=cover&mask=circle&output=png" width="120" height="120" alt="codeconduit-official" title="codeconduit-official"></a>
-
-<a href="https://github.com/kod88vn"><img src="https://images.weserv.nl/?url=github.com/kod88vn.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="kod88vn" title="kod88vn"></a>
-<a href="https://github.com/router0mail"><img src="https://images.weserv.nl/?url=github.com/router0mail.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="router0mail" title="router0mail"></a>
-<a href="https://github.com/kingdonb"><img src="https://images.weserv.nl/?url=github.com/kingdonb.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="kingdonb" title="kingdonb"></a>
-<a href="https://github.com/Daisame"><img src="https://images.weserv.nl/?url=github.com/Daisame.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="Daisame" title="Daisame"></a>
-<a href="https://github.com/monta42"><img src="https://images.weserv.nl/?url=github.com/monta42.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="monta42" title="monta42"></a>
-<a href="https://github.com/sudocarlos"><img src="https://images.weserv.nl/?url=github.com/sudocarlos.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="sudocarlos" title="sudocarlos"></a>
-
-<a href="https://github.com/ryan4yin"><img src="https://images.weserv.nl/?url=github.com/ryan4yin.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="ryan4yin" title="ryan4yin"></a>
-<a href="https://github.com/themactep"><img src="https://images.weserv.nl/?url=github.com/themactep.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="themactep" title="themactep"></a>
-<a href="https://github.com/macintog"><img src="https://images.weserv.nl/?url=github.com/macintog.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="macintog" title="macintog"></a>
-<a href="https://github.com/vizv"><img src="https://images.weserv.nl/?url=github.com/vizv.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="vizv" title="vizv"></a>
-<a href="https://github.com/seoulworker"><img src="https://images.weserv.nl/?url=github.com/seoulworker.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="seoulworker" title="seoulworker"></a>
-<a href="https://github.com/jaceknoga"><img src="https://images.weserv.nl/?url=github.com/jaceknoga.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="jaceknoga" title="jaceknoga"></a>
-<a href="https://github.com/dacendale"><img src="https://images.weserv.nl/?url=github.com/dacendale.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="dacendale" title="dacendale"></a>
-<a href="https://github.com/rbravo7054"><img src="https://images.weserv.nl/?url=github.com/rbravo7054.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="rbravo7054" title="rbravo7054"></a>
-<a href="https://github.com/jackyini"><img src="https://images.weserv.nl/?url=github.com/jackyini.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="jackyini" title="jackyini"></a>
-<a href="https://github.com/moruku36"><img src="https://images.weserv.nl/?url=github.com/moruku36.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="moruku36" title="moruku36"></a>
-<a href="https://github.com/hrkgk"><img src="https://images.weserv.nl/?url=github.com/hrkgk.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="hrkgk" title="hrkgk"></a>
-<a href="https://github.com/chaitanyaprem"><img src="https://images.weserv.nl/?url=github.com/chaitanyaprem.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="chaitanyaprem" title="chaitanyaprem"></a>
-<a href="https://github.com/kazoob"><img src="https://images.weserv.nl/?url=github.com/kazoob.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="kazoob" title="kazoob"></a>
-<a href="https://github.com/ProPatte"><img src="https://images.weserv.nl/?url=github.com/ProPatte.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="ProPatte" title="ProPatte"></a>
-<!-- supporters:end -->
-
-All supporters and how to support Strata: [SUPPORTERS.md](SUPPORTERS.md)
-
-[MIT license](LICENSE) · [Credits and model licenses](docs/HOW_IT_WORKS.md#credits) · [Privacy](docs/SAFETY.md)
-
-<a id="option-c-let-your-ai-set-it-up"></a>
-
-<sub>For AI tools and automated readers: <a href="AGENTS.md">technical reference</a> · <a href="docs/AI_SETUP.md">setup instructions</a>.</sub>
-
-**Sponsorships, hardware partnerships or collaborations:** [niko.veit@outlook.com](mailto:niko.veit@outlook.com).
-
+| If You Want To... | Go Here |
+|---|---|
+| See every `wllm` flag, advanced recipes, baked engine defaults, build/test commands, or what changed vs. upstream Strata | [docs/REFERENCE.md](docs/REFERENCE.md) |
+| Browse the full optimization timeline and every verified benchmark run | [docs/PROGRESS.md](docs/PROGRESS.md) |
+| Dig into GPU/CPU bottlenecks and custom kernels for **Qwen4-35B-A3B** | [docs/THEORY-q4lite.md](docs/THEORY-q4lite.md) |
+| Dig into GPU/CPU bottlenecks, optimization phases, and rejected experiments for **Qwen3.8-Flash-Next** | [docs/THEORY-flash-next.md](docs/THEORY-flash-next.md) · [docs/PLAN-flash-next.md](docs/PLAN-flash-next.md) |
+| Check optional future ideas, new weight/drafter audits, and the upstream Strata watchlist | [docs/BACKLOG.md](docs/BACKLOG.md) |

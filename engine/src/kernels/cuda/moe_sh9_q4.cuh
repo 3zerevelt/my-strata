@@ -17,7 +17,7 @@
 //     Q8_1), and down (2-half non-FMA __fadd_rn): 0-ULP bitwise identical (memcmp == 0) to shared_expert_multi!
 #pragma once
 
-#if defined(STRATA_Q4_OPT) && STRATA_EXP_LAYOUTS && !defined(__HIPCC__)
+#if defined(STRATA_Q4_OPT) && STRATA_EXP_LAYOUTS && !defined(STRATA_HIP_GFX906)
 
 namespace {
 
@@ -41,7 +41,11 @@ __device__ __forceinline__ int8_t sh9_q8_1_quant_fast(float xi, float d, float a
 // Launch 1: GU + SwiGLU + Q8_1 with 9th-route Q8_0 shared expert at blockIdx.y == 0.
 // Split-out parameters (no unused sh_down/sh_out) keep live register pressure <= 64 with STACK: 0!
 template<int TG>
+#if defined(__HIPCC__)
+__global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8, 16))) native_gu_fused_sh9_kernel(const unsigned long long* grp_ptr_,
+#else
 __global__ void __launch_bounds__(512, 2) native_gu_fused_sh9_kernel(const unsigned long long* grp_ptr_,
+#endif
                                                                      const int32_t* grp_start_,
                                                                      const int32_t* n_groups_,
                                                                      const int32_t* ent_tok_,
@@ -257,7 +261,11 @@ __global__ void __launch_bounds__(512, 2) native_gu_fused_sh9_kernel(const unsig
 
 // Launch 2: Down projection with 9th-route Q8_0 shared expert at blockIdx.y == 0.
 template<int TD>
+#if defined(__HIPCC__)
+__global__ void __launch_bounds__(512) native_down_lds_sh9_kernel(const unsigned long long* grp_ptr_,
+#else
 __global__ void __launch_bounds__(512, 2) native_down_lds_sh9_kernel(const unsigned long long* grp_ptr_,
+#endif
                                                                      const int32_t* grp_start_,
                                                                      const int32_t* n_groups_,
                                                                      const int32_t* ent_dst_,

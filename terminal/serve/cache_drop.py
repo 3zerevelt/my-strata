@@ -8,7 +8,10 @@ model files are advised, and only after the engine process has ended (its mappin
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
+
+_GGUF_SHARD_RE = re.compile(r"^(.+)-(\d{5})-of-(\d{5})(\.gguf)$")
 
 
 def enabled(env=None) -> bool:
@@ -16,18 +19,45 @@ def enabled(env=None) -> bool:
     return os.name != "nt" and env.get("STRATA_DROP_CACHE_ON_EXIT", "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _expand_gguf_shards(q: Path) -> list[str]:
+    """If `q` is shard 00001-of-NNNNN of a split GGUF, return all existing sibling shards so none stay in page cache."""
+    m = _GGUF_SHARD_RE.match(q.name)
+    if not m:
+        return [str(q)]
+    stem, _, total_s, ext = m.groups()
+    total = int(total_s)
+    if total <= 1 or total > 512:
+        return [str(q)]
+    shards: list[str] = []
+    for idx in range(1, total + 1):
+        cand = q.parent / f"{stem}-{idx:05d}-of-{total_s}{ext}"
+        if cand.is_file():
+            shards.append(str(cand))
+    return shards or [str(q)]
+
+
 def model_files(paths) -> list[str]:
-    """The regular files named by `paths` (a file, or a directory walked recursively); missing ones are skipped."""
+    """The regular files named by `paths` (a file, expanding multi-shard GGUFs, or a directory walked recursively); missing ones are skipped."""
     out: list[str] = []
+    seen: set[str] = set()
+
+    def add(p: str) -> None:
+        if p not in seen:
+            seen.add(p)
+            out.append(p)
+
     for p in paths:
         if not p:
             continue
         q = Path(p)
         try:
             if q.is_file():
-                out.append(str(q))
+                for s in _expand_gguf_shards(q):
+                    add(s)
             elif q.is_dir():
-                out.extend(str(f) for f in sorted(q.rglob("*")) if f.is_file())
+                for f in sorted(q.rglob("*")):
+                    if f.is_file():
+                        add(str(f))
         except OSError:
             continue
     return out
@@ -63,7 +93,7 @@ def drop_after_exit(engine, env=None, advise=None) -> int:
         return 0
     spawn = getattr(engine, "spawn", None)
     args = list(spawn[1]) if spawn else []
-    wanted = {"--native", "--pack", "--mmproj", "--model"}
+    wanted = {"--native", "--pack", "--mmproj", "--model", "--ple-gguf", "--draft-model"}
     paths = [v for k, v in zip(args, args[1:]) if k in wanted]
     n = drop(paths or [getattr(engine, "model_path", None)], advise)
     print(f"[strata] STRATA_DROP_CACHE_ON_EXIT: released the page cache of {n} model files", flush=True)

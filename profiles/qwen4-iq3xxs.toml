@@ -1,0 +1,73 @@
+# ISTA-DASLab Qwen4-35B-A3B GSQ-RCO-IQ3_XXS (13.02 GiB GPU: 11.28 GiB experts + 1.74 GiB dense)
+# + Q8_0 PLE in RAM (20.27 GiB) + alesha-pro cvec (L1..39) + agentionai DFlash2-Agent (hybrid) / Dec-7 blk.40 MTP + CPU vision
+name = "qwen4-iq3xxs"
+description = "Qwen4-35B-A3B GSQ-RCO-IQ3_XXS + Q8_0 PLE in RAM (Fast Desktop + 1M Max)"
+engine = "qwen4"
+family = "qwen4"
+model_name = "qwen4-35b-a3b-iq3xxs"
+modes = ["desktop", "max"]
+trained_context = 1048576
+reasoning_loop_recovery = "recover"
+
+native = "${WLLM_DATA_DIR}/models/qwen4-35b-a3b/IQ3_XXS/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-trunk40.gguf"
+pack_dir = "${WLLM_DATA_DIR}/packs/qwen4-35b-a3b-iq3xxs"
+ple_gguf = "${WLLM_DATA_DIR}/models/qwen4-35b-a3b/ngram-Q8_0.gguf"
+expert_profile = "terminal/data/qwen4_strp_ranks.bin"
+# Generated in Phase 4 C1 via build/white-qwen4/tune_hipblaslt
+hipblaslt_table = "tuning/gfx1101-q4lite-hipblaslt-100401.txt"
+vision_mmproj = "${WLLM_DATA_DIR}/models/qwen4-35b-a3b/mmproj-Qwen4-35B-A3B-BF16.gguf"
+
+[drafter]
+# Baked winner: agentionai DFlash2-Agent hybrid-selq4 (393 MiB VRAM w/ Q4 head, +37 MiB over RadixArk;
+# +20%..+24% coding-agent, +69% tool calls, peak 261 tok/s code, 241 tok/s @ 26.1K; Max 256K stays 100% ar_on()).
+# Stock RadixArk remains one flag away via: --draft-model ${WLLM_DATA_DIR}/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack
+# Dec-7 blk.40 MTP remains configured for instant override via: --drafter mtp (auto-sets spec=4, draft-conf=0.50)
+mode = "dflash2"
+mtp_dir = "${WLLM_DATA_DIR}/packs/qwen4-35b-a3b-iq3xxs/mtp-rt"
+model = "${WLLM_DATA_DIR}/dflash2/qwen4-35b-a3b-dflash2-agent.hybrid-selq4.pack"
+vocab = "terminal/data/draft_vocab.bin"
+tap = "block-input"
+fallback = "none"
+spec = 6
+draft_conf = 0.35
+mtp_spec = 4
+mtp_draft_conf = 0.50
+
+[cvec]
+file = "${WLLM_DATA_DIR}/models/cvec/qwen4-35b-a3b-cvec-nht.gguf"
+scale = 1.0
+layer_range = "1,39"
+mode = "project"
+dir = "per-layer"
+default_desktop = true
+default_max = true
+
+[sampling_defaults]
+# Prevents 2.85x Hanzi / multilingual leak spike
+presence_penalty = 0.0
+
+[env]
+# All verified C1-C5 + Item 1 + F3 gfx1101 winners are baked into white_defaults.hpp (zero flag clutter).
+
+[desktop]
+context = 262144
+kv = "int8"
+kv_resident = 20480
+vram_reserve_mib = 2048
+prefill = 8192
+pcie_frac = 0
+conv_cache_mib = 1024
+memguard_mib = 2500
+min_avail_mmap_mib = 24000
+
+[max]
+# 256K keeps 10,240/10,240 (100%) experts in VRAM (ar_on() zero-doorbell, ~790 MiB VRAM w/ DFlash2-Agent hybrid / 828 MiB w/ RadixArk & 42 GiB RAM free).
+# Pass --context 1048576 when 1M context is needed (native 1M trained context; no YaRN scaling).
+context = 262144
+kv = "int8"
+kv_resident = 20480
+vram_reserve_mib = 256
+prefill = 8192
+pcie_frac = 0
+conv_cache_mib = 1792
+memguard_mib = 1500

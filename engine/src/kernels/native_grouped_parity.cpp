@@ -66,10 +66,13 @@ const char* name_of(int t) {
         case 7: return "Q5_1";
         case 8: return "Q8_0";
         case 6: return "Q5_0";
+        case 147: return "TQP5";
+        case 148: return "TQP6";
+        case 149: return "TQP7";
         default: return "?";
     }
 }
-int block_values(int t) { return t == 20 || t == 7 || t == 8 || t == 6 || t == 2 || t == 3 ? 32 : t == 42 ? 64 : 256; }   // (6 = Q5_0: 32-value blocks, each needs its own finite scale)
+int block_values(int t) { return t == 20 || t == 7 || t == 8 || t == 6 || t == 2 || t == 3 ? 32 : t == 42 ? 64 : (t >= 144 && t <= 149) ? 128 : 256; }
 
 // `rows` rows of `n` values of format t: random bytes, then a finite fp16 scale in every block
 std::vector<uint8_t> random_rows(int t, int64_t rows, int64_t n, std::mt19937& rng) {
@@ -378,8 +381,9 @@ void bench(cudaStream_t s, std::mt19937& rng) {
 }
 
 
-#if defined(STRATA_Q4_OPT) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_HIP_GFX906)
 void check_moe_sh9(cudaStream_t s, std::mt19937& rng, bool do_bench) {
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     {
         int dev = 0, maj = 0, mnr = 0;
         if (cudaGetDevice(&dev) == cudaSuccess &&
@@ -392,6 +396,7 @@ void check_moe_sh9(cudaStream_t s, std::mt19937& rng, bool do_bench) {
             }
         }
     }
+#endif
     auto set_env = [](const char* k, const char* v) {
 #if defined(_WIN32)
         _putenv_s(k, v ? v : "");
@@ -406,6 +411,9 @@ void check_moe_sh9(cudaStream_t s, std::mt19937& rng, bool do_bench) {
     set_env("STRATA_MOE_SH9", "1");
 
     const std::pair<int, int> pairs[] = {
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+        {21, 21}, {22, 21}, {16, 21}, {17, 21}, {18, 21}, {22, 18}, {29, 16},
+#endif
         {12, 13},
 #ifdef STRATA_Q6K_EXPERTS
         {13, 14}, {12, 14}, {14, 14},
@@ -499,15 +507,15 @@ void check_moe_sh9(cudaStream_t s, std::mt19937& rng, bool do_bench) {
             for (size_t i = 0; i < L.bytes; ++i) hblob[i] = (uint8_t) (rng() & 0x2fu);
             ck(cudaMemcpy(d_blobs + (size_t) b * slot, hblob.data(), L.bytes, cudaMemcpyHostToDevice), "sh9 bcp");
         }
-        for (int n_tok : {1, 4, 8}) {
-            const int ng = (n_tok == 1) ? 8 : (n_tok == 4 ? 20 : ng_t8);
+        for (int n_tok : {1, 4, 6, 8}) {
+            const int ng = (n_tok == 1) ? 8 : (n_tok == 4 ? 20 : (n_tok == 6 ? 27 : ng_t8));
             std::vector<unsigned long long> hptr(cap_groups, 0);
             std::vector<int32_t> hstart(cap_groups + 1, 0), hdst(cap_entries, 0), htok(cap_entries, 0);
             int cur = 0;
             for (int g = 0; g < ng; ++g) {
                 hptr[g] = (unsigned long long) (d_blobs + (size_t) (g % n_blobs) * slot);
                 hstart[g] = cur;
-                int c = (n_tok == 1) ? 1 : (n_tok == 4 ? (g < 12 ? 2 : 1) : counts_t8[g]);
+                int c = (n_tok == 1) ? 1 : (n_tok == 4 ? (g < 12 ? 2 : 1) : (n_tok == 6 ? (g < 2 ? 4 : g < 6 ? 3 : g < 13 ? 2 : 1) : counts_t8[g]));
                 for (int j = 0; j < c; ++j) {
                     hdst[cur] = cur;
                     htok[cur] = (cur + j) % n_tok;
@@ -564,7 +572,7 @@ void check_moe_sh9(cudaStream_t s, std::mt19937& rng, bool do_bench) {
                 std::printf("  PASS moe_sh9 (%d,%d) T=%d 0-ULP BITWISE EXACT (routed + 9th-route Q8_0 shared)\n", tg, td, n_tok);
             }
         }
-        if (do_bench && (tg == 12 && td == 13)) {
+        if (do_bench && ((tg == 12 && td == 13) || (tg == 21 && td == 21))) {
             cudaEvent_t e0, e1;
             cudaEventCreate(&e0); cudaEventCreate(&e1);
             auto bench_fn = [&](bool fused) {
@@ -573,9 +581,12 @@ void check_moe_sh9(cudaStream_t s, std::mt19937& rng, bool do_bench) {
                 for (int r = 0; r < 16; ++r) {
                     if (fused) {
                         k::native_expert_grouped_sh9(L, d_ptr, d_start, d_ng, d_dst, d_tok, cap_groups, cap_entries,
-                                                     d_x, d_scratch, d_out1, sh_gate, sh_up, sh_down, d_sh_hq, d_sh_out1, 8, s);
+                                                     d_x, d_scratch, d_out1, sh_gate, sh_up, sh_down, d_sh_hq, d_sh_out1, 6, s);
                     } else {
-                        k::native_expert_grouped(L8, d_sh_ptr, d_sh_start, d_sh_ng, d_sh_dst, d_sh_tok, 1, 8, d_x, d_scratch, d_sh_out0, s, 0);
+                        k::native_mmvq(8, sh_gate, d_x, d_ref_gate, n_embd, n_ff, 6, s);
+                        k::native_mmvq(8, sh_up, d_x, d_ref_up, n_embd, n_ff, 6, s);
+                        k::native_swiglu_quantize_q8_1(d_ref_gate, d_ref_up, d_ref_hq, n_ff, 6, s);
+                        k::native_mmvq(8, sh_down, d_ref_hq, d_sh_out0, n_ff, n_embd, 6, s);
                         k::native_expert_grouped(L, d_ptr, d_start, d_ng, d_dst, d_tok, cap_groups, cap_entries, d_x, d_scratch, d_out0, s, 0);
                     }
                 }
@@ -594,8 +605,8 @@ void check_moe_sh9(cudaStream_t s, std::mt19937& rng, bool do_bench) {
             };
             const double us_sep = bench_fn(false);
             const double us_f = bench_fn(true);
-            std::printf("  BENCH moe_sh9 (12,13) T=8 ng=28: sep=%.2f us/L  fused_sh9=%.2f us/L  delta=%+.1f%% (40L: %.3f -> %.3f ms)\n",
-                        us_sep, us_f, 100.0 * (us_f - us_sep) / us_sep, us_sep * 0.04, us_f * 0.04);
+            std::printf("  BENCH moe_sh9 (%d,%d) T=6: sep=%.2f us/L  fused_sh9=%.2f us/L  delta=%+.1f%% (40L: %.3f -> %.3f ms)\n",
+                        tg, td, us_sep, us_f, 100.0 * (us_f - us_sep) / us_sep, us_sep * 0.04, us_f * 0.04);
             cudaEventDestroy(e0); cudaEventDestroy(e1);
         }
         cudaFree(d_blobs);
@@ -609,6 +620,111 @@ void check_moe_sh9(cudaStream_t s, std::mt19937& rng, bool do_bench) {
     cudaFree(d_sh_ptr); cudaFree(d_sh_start); cudaFree(d_sh_ng); cudaFree(d_sh_dst); cudaFree(d_sh_tok);
 }
 #endif
+
+// Qwen4-35B-A3B (2048 x 512) IQ decode microbenchmark: alternating ctl (STRATA_WHITE_IQ=0) vs cand (STRATA_WHITE_IQ=1)
+// across GU-only, DOWN-only, and ALL (40 layers captured in a graph, cold DRAM blobs) with exact bitwise check.
+void bench_q4_iq(cudaStream_t s, std::mt19937& rng) {
+    auto set_env = [](const char* k, const char* v) {
+        if (v) setenv(k, v, 1); else unsetenv(k);
+    };
+    const struct { int gu, dt; const char* lbl; } pairs[] = {
+        {21, 21, "IQ3_S/IQ3_S (16L)"},
+        {22, 21, "IQ2_S/IQ3_S (6L)"},
+        {16, 21, "IQ2_XXS/IQ3_S (4L)"},
+        {17, 21, "IQ2_XS/IQ3_S (2L)"},
+        {18, 21, "IQ3_XXS/IQ3_S (2L)"},
+        {22, 18, "IQ2_S/IQ3_XXS (2L)"},
+        {29, 16, "IQ1_M/IQ2_XXS (1L)"},
+    };
+    // Real T=1 (8 groups x 1 = 8 entries) and T=6 (27 groups: 14x1, 7x2, 4x3, 2x4 = 48 entries)
+    std::vector<int> sz_t1(8, 1);
+    std::vector<int> sz_t6;
+    sz_t6.insert(sz_t6.end(), 14, 1);
+    sz_t6.insert(sz_t6.end(), 7, 2);
+    sz_t6.insert(sz_t6.end(), 4, 3);
+    sz_t6.insert(sz_t6.end(), 2, 4);
+    const struct { const char* name; int T; std::vector<int> sizes; } shapes[] = {
+        {"T1 (8g/8e)", 1, sz_t1},
+        {"T6 (27g/48e)", 6, sz_t6},
+    };
+    cudaEvent_t e0, e1;
+    ck(cudaEventCreate(&e0), "e0");
+    ck(cudaEventCreate(&e1), "e1");
+    std::printf("\n--bench-q4: Qwen4 2048x512 IQ decode (40-layer cold DRAM graph, alternating ctl=em8 vs cand=white_iq)\n");
+    std::printf("  %-18s %-12s | %-5s | %8s %8s %7s | %s\n", "pair", "shape", "phase", "ctl_us", "cand_us", "delta", "parity");
+    for (const auto& pr : pairs) {
+        for (const auto& sh : shapes) {
+            Setup S(pr.gu, pr.dt, 2048, 512, sh.T, 8, 32, rng, s);
+            const int ng = S.plan_sizes(sh.sizes, 0, rng);
+            const Layers Ls(S, ng);
+            // Bitwise parity check (ALL)
+            std::vector<uint8_t> h_ctl(S.out_floats * 4), h_cand(S.out_floats * 4);
+            auto run_one = [&](const char* wiq, std::vector<uint8_t>& dst) {
+                set_env("STRATA_WHITE_IQ", wiq);
+                k::native_expert_set_mode(8, 0);
+                ck(cudaMemsetAsync(S.out, 0x55, S.out_floats * 4, s), "ms");
+                k::native_expert_grouped(S.L, Ls.ptr[0], S.start, S.n, S.dst, S.tok, S.cap, S.cap, S.xq, S.scr, S.out, s, 0);
+                ck(cudaMemcpyAsync(dst.data(), S.out, dst.size(), cudaMemcpyDeviceToHost, s), "d2h");
+                ck(cudaStreamSynchronize(s), "sync");
+            };
+            const char* cand_mode = std::getenv("STRATA_WHITE_IQ_CAND");
+            if (!cand_mode || !cand_mode[0]) cand_mode = "1";
+            run_one("0", h_ctl);
+            run_one(cand_mode, h_cand);
+            const bool eq = (std::memcmp(h_ctl.data(), h_cand.data(), h_ctl.size()) == 0);
+            if (!eq) {
+                ++g_fail;
+                const float* a = (const float*) h_ctl.data();
+                const float* b = (const float*) h_cand.data();
+                float maxd = 0.0f; int diffs = 0;
+                for (size_t i = 0; i < S.out_floats; ++i) {
+                    if (std::memcmp(&a[i], &b[i], 4) != 0) { ++diffs; maxd = std::max(maxd, std::fabs(a[i] - b[i])); }
+                }
+                std::printf("  FAIL parity %s %s: %d diffs maxd=%.3e\n", pr.lbl, sh.name, diffs, maxd);
+            }
+            for (const auto& ph : std::vector<std::pair<int, const char*>>{{1, "GU"}, {2, "DOWN"}, {0, "ALL"}}) {
+                auto make_g = [&](const char* wiq) {
+                    set_env("STRATA_WHITE_IQ", wiq);
+                    k::native_expert_set_mode(8, ph.first);
+                    cudaGraph_t g; cudaGraphExec_t ge;
+                    ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "cap");
+                    for (int l = 0; l < 40; ++l)
+                        k::native_expert_grouped(S.L, Ls.ptr[l], S.start, S.n, S.dst, S.tok, S.cap, S.cap, S.xq, S.scr, S.out, s, 0);
+                    ck(cudaStreamEndCapture(s, &g), "ecap");
+                    ck(cudaGraphInstantiate(&ge, g, 0), "inst");
+                    ck(cudaGraphDestroy(g), "des");
+                    return ge;
+                };
+                cudaGraphExec_t ga = make_g("0"), gb = make_g(cand_mode);
+                std::vector<float> ta, tb;
+                auto timed = [&](cudaGraphExec_t ge) {
+                    ck(cudaEventRecord(e0, s), "e0");
+                    ck(cudaGraphLaunch(ge, s), "gl");
+                    ck(cudaEventRecord(e1, s), "e1");
+                    ck(cudaEventSynchronize(e1), "sy");
+                    float ms = 0.0f; ck(cudaEventElapsedTime(&ms, e0, e1), "el");
+                    return 1e3f * ms / 40.0f;
+                };
+                for (int i = 0; i < 6 + 16; ++i) {
+                    const bool a_first = (i % 2 == 0);
+                    const float x = timed(a_first ? ga : gb), y = timed(a_first ? gb : ga);
+                    if (i < 6) continue;
+                    ta.push_back(a_first ? x : y);
+                    tb.push_back(a_first ? y : x);
+                }
+                ck(cudaGraphExecDestroy(ga), "da");
+                ck(cudaGraphExecDestroy(gb), "db");
+                const float ma = median(ta), mb = median(tb);
+                std::printf("  %-18s %-12s | %-5s | %8.2f %8.2f %+6.1f%% | %s\n",
+                            pr.lbl, sh.name, ph.second, ma, mb, 100.0f * (mb - ma) / ma,
+                            ph.first == 0 ? (eq ? "EXACT" : "DIFF") : "");
+            }
+        }
+    }
+    k::native_expert_set_mode(-1, 0);
+    set_env("STRATA_WHITE_IQ", nullptr);
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+}
 
 }  // namespace
 
@@ -630,14 +746,21 @@ int main(int argc, char** argv) {
         }
     }
 #endif
-    bool do_bench = false, sh9_only = false;
+    bool do_bench = false, sh9_only = false, bench_q4 = false;
     for (int ai = 1; ai < argc; ++ai) {
         if (std::string(argv[ai]) == "--bench") do_bench = true;
         if (std::string(argv[ai]) == "--sh9-only") sh9_only = true;
+        if (std::string(argv[ai]) == "--bench-q4") bench_q4 = true;
     }
     cudaStream_t s;
     ck(cudaStreamCreate(&s), "stream");
     std::mt19937 rng(316);
+    if (bench_q4) {
+        bench_q4_iq(s, rng);
+        std::printf("native_grouped_parity (--bench-q4): %d failures\n", g_fail);
+        cudaStreamDestroy(s);
+        return g_fail ? 1 : 0;
+    }
     if (!sh9_only) {
     for (int gu : {16, 17, 18, 21, 22, 23, 29, 42, 12, 13,
 #ifdef STRATA_Q6K_EXPERTS
@@ -651,6 +774,47 @@ int main(int argc, char** argv) {
     // (IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S/Q2_0/IQ3_XXS/IQ4_XS gate/up; Q2_0/IQ4_NL/Q5_0/Q8_0 down; IQ4_XS is 256-wide so n_ff 640 needs a 32-block down)
     for (int gu : {29, 16, 17, 22, 42, 18, 23})
         for (int dt : {42, 20, 6, 8}) check(gu, dt, 2560, 640, s, rng);
+    // Phase F4.2: flash-gyro-l TQP5/6/7 (147/148/149) with had_block=128 + d_signs at 2560 x 640 (0-ULP vs v1)
+    {
+        std::vector<float> hsigns(640);
+        for (int i = 0; i < 640; ++i) hsigns[i] = ((rng() & 1u) ? 1.0f : -1.0f);
+        float* d_signs = nullptr;
+        ck(cudaMalloc(&d_signs, 640 * sizeof(float)), "tqp signs");
+        ck(cudaMemcpy(d_signs, hsigns.data(), 640 * sizeof(float), cudaMemcpyHostToDevice), "tqp signs cpy");
+        for (int tp : {147, 148, 149}) {
+            Setup S(tp, tp, 2560, 640, 6, 4, 9, rng, s);
+            S.L.had_block = 128;
+            S.L.d_signs = d_signs;
+            int calls = 0, bad = 0;
+            size_t written = 0;
+            for (const int base : {0, 7}) {
+                for (const int groups : {0, 1, 2, 3, 5, 8, 24}) {
+                    const int ng = S.plan(groups, base, rng);
+                    const auto ref = S.result(true, 0, 0x00, s);
+                    size_t w = 0;
+                    for (size_t i = 0; i < S.out_floats; ++i) w += ref[i] != 0xFFFFFFFFu;
+                    written += w;
+                    for (const int64_t gy : {(int64_t) 0, (int64_t) 1, (int64_t) 2, (int64_t) 3, (int64_t) 4, (int64_t) S.cap + 3}) {
+                        const auto got = S.result(false, gy, (calls & 1) ? 0x7F : 0x00, s);
+                        ++calls;
+                        size_t diff = 0;
+                        for (size_t i = 0; i < ref.size(); ++i) diff += ref[i] != got[i];
+                        if (diff) {
+                            std::printf("  %-8s/%-7s had128 base %d, %d groups, grid_groups %lld: %zu of %zu words differ  FAIL\n",
+                                        name_of(tp), name_of(tp), base, ng, (long long) gy, diff, ref.size());
+                            if (!bad) diff_list(ref, got, 2560, S.out_floats, "first failure");
+                            ++bad;
+                        }
+                    }
+                }
+            }
+            std::printf("%-8s/%-7s %5d x %4d had128  %d calls: %s (%zu output floats written in all)\n",
+                        name_of(tp), name_of(tp), 2560, 640, calls, bad ? "FAIL" : "bitwise equal to v1", written);
+            if (written == 0) { std::printf("  nothing was written: FAIL\n"); ++bad; }
+            g_fail += bad;
+        }
+        ck(cudaFree(d_signs), "tqp signs free");
+    }
     check(21, 23, 2560, 768, s, rng);
     // Qwen4-35B-A3B's UD-IQ2_* files: IQ2_XXS / IQ2_XS / IQ2_S gate/up with the same three as downs, at the model's 2048 x 512
     for (int gu : {16, 17, 22})
@@ -661,7 +825,7 @@ int main(int argc, char** argv) {
     for (int gu : {19, 29, 16, 17, 22, 18, 21})
         for (int dt : {16, 17, 22, 18, 21}) check(gu, dt, 2048, 512, s, rng);
     }
-#if defined(STRATA_Q4_OPT) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_HIP_GFX906)
     check_moe_sh9(s, rng, do_bench);
 #endif
     if (do_bench && !sh9_only) bench(s, rng);

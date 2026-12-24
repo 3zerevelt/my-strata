@@ -190,20 +190,31 @@ def reasoning_repeat_coverage(text):
 
 
 def focused_recovery_prompt(tok, ids, generated):
-    """The prompt's ids with the xhigh effort sentence of the first system message replaced by the low one, then
-    every token generated so far.  A splice of token ids: the prompt is never decoded and encoded again, so a literal
-    `</think>` or vision marker in it (#537, #554) stays what it was.  None when the sentence is not there as whole
-    tokens in the first system message (a user's text never counts).  No answer or end-of-thinking is inserted."""
+    """The prompt's ids with any above-low effort sentence (xhigh/high/medium on Flash-Next or Qwen4; #8669) in the
+    first system message replaced by its corresponding low-effort sentence, then every token generated so far.
+    A splice of token ids: the prompt is never decoded and encoded again, so a literal `</think>` or vision marker
+    in it (#537, #554) stays what it was.  None when no replaceable effort sentence is present in the first system
+    message (a user's text never counts).  No answer or end-of-thinking is inserted."""
     end = tok.encode(IM_END, parse_special=True)
     if len(end) != 1 or end[0] not in ids:
         return None
     head = ids[:ids.index(end[0])]
     if not tok.decode(head).startswith("<|im_start|>system\n"):
         return None
-    old, new = tok.encode(HIGH_EFFORT, parse_special=False), tok.encode(LOW_EFFORT, parse_special=False)
-    for i in range(len(head) - len(old) + 1):
-        if head[i:i + len(old)] == old:
-            return ids[:i] + new + ids[i + len(old):] + list(generated)
+    replacements = [
+        (EFFORT_TEXT["xhigh"], LOW_EFFORT),
+        (EFFORT_TEXT["medium"], LOW_EFFORT),
+        ("Reasoning effort is set to xhigh.", "Reasoning effort is set to low."),
+        ("Reasoning effort is set to high.", "Reasoning effort is set to low."),
+    ]
+    for old_text, new_text in replacements:
+        old = tok.encode(old_text, parse_special=False)
+        if not old:
+            continue
+        new = tok.encode(new_text, parse_special=False)
+        for i in range(len(head) - len(old) + 1):
+            if head[i:i + len(old)] == old:
+                return ids[:i] + new + ids[i + len(old):] + list(generated)
     return None
 
 

@@ -5237,6 +5237,40 @@ const uint8_t* FileExpertSource::resident_blob(int64_t layer, int64_t expert) co
     return resident_blob(index);   // through the rotation's ownership table when STRATA_EXCHANGE_ROTATE is on
 }
 
+bool FileExpertSource::can_direct_exchange() const {
+    return complement_ready_ && complement_pinned_ && complement_host_ != nullptr && complement_device_ != nullptr &&
+           !exchange_storage_.active() && staged_.empty();
+}
+
+bool FileExpertSource::commit_direct_exchange(int64_t layer, int64_t in, int64_t out) {
+    if (!can_direct_exchange() || layer < 0 || layer >= n_layers_ || in < 0 || in >= n_expert_ ||
+        out < 0 || out >= n_expert_) return false;
+    const size_t i_in = (size_t) layer * (size_t) n_expert_ + (size_t) in;
+    const size_t i_out = (size_t) layer * (size_t) n_expert_ + (size_t) out;
+    if (!detail::exchange_cache_complement(complement_offsets_, i_in, i_out)) return false;
+    ++exchanges_;
+    return true;
+}
+
+bool FileExpertSource::verify_resident_against_file(int64_t layer, int64_t expert, std::string& err) {
+    err.clear();
+    const uint8_t* got = resident_blob(layer, expert);
+    if (got == nullptr) { err = "not resident in RAM complement"; return false; }
+    const uint64_t bb = layer_blob_bytes_[(size_t) layer];
+    std::vector<uint8_t> ref((size_t) bb);
+    if (!copy_from_files(layer, expert, ref.data())) { err = "copy_from_files failed"; return false; }
+    if (std::memcmp(got, ref.data(), (size_t) bb) != 0) {
+        size_t first = 0;
+        while (first < (size_t) bb && got[first] == ref[first]) ++first;
+        char buf[160];
+        std::snprintf(buf, sizeof buf, "RAM mismatch at byte %zu/%llu (got %02x want %02x)",
+                      first, (unsigned long long) bb, (unsigned) got[first], (unsigned) ref[first]);
+        err = buf;
+        return false;
+    }
+    return true;
+}
+
 const uint8_t* FileExpertSource::blob_stable(int64_t layer, int64_t expert) {
     if (io_pf_ && role_ptr_.empty() && direct_.empty()) {
         if (complement_ready_ && layer >= 0 && expert >= 0 && layer < n_layers_ && expert < n_expert_) {
@@ -5708,8 +5742,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         }
         if (d.fetch_admit > 0 && P.dst2 != nullptr)
             for (int q = 0; q < fetches; ++q) P.dst2[q] = 0;   // staging
-        if (fetch_on && fetches > 0 && (size_t) d.layers < d.fetch_avail.size()) d.fetch_avail[(size_t) d.layers] = 1;
-        if (fetch_on && fetches > 0) {
+        const bool direct_res_ok = d.fetch_resident_src == nullptr ||
+                                   (P.last_group && d.fetch_resident_src->can_direct_exchange());
+        if (fetch_on && fetches > 0 && direct_res_ok && (size_t) d.layers < d.fetch_avail.size())
+            d.fetch_avail[(size_t) d.layers] = 1;
+        if (fetch_on && fetches > 0 && direct_res_ok) {
             // the fetched experts routed enough, most-routed first, each against the next least-routed resident expert
             // of the layer that the window does not route (its slot is read by nothing until the next window)
             const size_t lb = (size_t) d.layers * (size_t) d.n_expert;
@@ -5737,8 +5774,18 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 const int32_t e = ids[pcie_i0[q]], v = vic[j];
                 if (use[e] < use[v] + d.fetch_margin) break;
                 const int32_t slot = d.res_mut[lb + (size_t) v];
-                P.dst2[q] = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
-                                                                                   : (size_t) slot * (size_t) d.cache_blob));
+                const unsigned long long slot_addr = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
+                                                                                                            : (size_t) slot * (size_t) d.cache_blob));
+                unsigned long long dst2_val = slot_addr;
+                if (d.fetch_resident_src != nullptr) {
+                    if (!d.fetch_resident_src->has_resident(d.layers, e)) continue;
+                    if (!d.fetch_resident_src->has_resident(d.layers, v)) {
+                        if ((slot_addr & 15ULL) != 0ULL || (bb & 15ULL) != 0ULL) continue;
+                        dst2_val = slot_addr | 1ULL;   // in-kernel full-duplex swap-back v -> pinned RAM
+                        d.fetch_exchanges.push_back({(int32_t) d.layers, e, v, slot});
+                    }
+                }
+                P.dst2[q] = dst2_val;
                 d.res_mut[lb + (size_t) v] = -1;   // kNotResident
                 d.res_mut[lb + (size_t) e] = slot;
                 ++d.fetch_admitted;

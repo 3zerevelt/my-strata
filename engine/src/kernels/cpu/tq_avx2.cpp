@@ -192,6 +192,122 @@ bool tqp_fast_on() {
     return on;
 }
 
+// L1d-resident 8 KiB codebook path for TQP5/6/7 (STRATA_TQP_L1=1 default, 2=vpgatherdd, 0=legacy 256 KiB table).
+// Collapses 64 random lookups/block from 256 KiB (8x Zen 3 L1d) into 8 KiB (25% of L1d), eliminates the st[64] stack
+// array and 192 byte loads via tq_wrap_tqp / tq_state_tqp_w, and replaces 8x slow _mm_hadd_epi32 with a 1-uop 4x4
+// int32 transpose sum.  Bitwise 0-ULP identical to rows_scalar_tqp_t (verified by tqp_cpu_test).
+inline __m128i reduce4_exact(__m256i p0, __m256i p1, __m256i p2, __m256i p3) {
+    const __m128i q0 = _mm_add_epi32(_mm256_castsi256_si128(p0), _mm256_extracti128_si256(p0, 1));
+    const __m128i q1 = _mm_add_epi32(_mm256_castsi256_si128(p1), _mm256_extracti128_si256(p1, 1));
+    const __m128i q2 = _mm_add_epi32(_mm256_castsi256_si128(p2), _mm256_extracti128_si256(p2, 1));
+    const __m128i q3 = _mm_add_epi32(_mm256_castsi256_si128(p3), _mm256_extracti128_si256(p3, 1));
+    const __m128i t0 = _mm_unpacklo_epi32(q0, q1);
+    const __m128i t1 = _mm_unpackhi_epi32(q0, q1);
+    const __m128i t2 = _mm_unpacklo_epi32(q2, q3);
+    const __m128i t3 = _mm_unpackhi_epi32(q2, q3);
+    const __m128i c0 = _mm_add_epi32(_mm_unpacklo_epi64(t0, t2), _mm_unpackhi_epi64(t0, t2));
+    const __m128i c1 = _mm_add_epi32(_mm_unpacklo_epi64(t1, t3), _mm_unpackhi_epi64(t1, t3));
+    return _mm_add_epi32(c0, c1);
+}
+
+template <int KB>
+inline __m128i pair2_l1(const uint32_t* ptab, const uint8_t* qs, uint64_t wrap, int t0) {
+    const uint32_t p0 = (tq_state_tqp_w<KB>(qs, wrap, t0 + 0) * 0x9e3779b1u) >> 21;
+    const uint32_t p1 = (tq_state_tqp_w<KB>(qs, wrap, t0 + 1) * 0x9e3779b1u) >> 21;
+    return _mm_unpacklo_epi32(_mm_cvtsi32_si128((int) ptab[p0]), _mm_cvtsi32_si128((int) ptab[p1]));
+}
+
+template <int KB>
+inline __m256i pairs8_l1(const uint32_t* ptab, const uint8_t* qs, uint64_t wrap, int t0) {
+    const __m128i a0 = pair2_l1<KB>(ptab, qs, wrap, t0 + 0);
+    const __m128i a1 = pair2_l1<KB>(ptab, qs, wrap, t0 + 2);
+    const __m128i a2 = pair2_l1<KB>(ptab, qs, wrap, t0 + 4);
+    const __m128i a3 = pair2_l1<KB>(ptab, qs, wrap, t0 + 6);
+    return _mm256_set_m128i(_mm_unpacklo_epi64(a2, a3), _mm_unpacklo_epi64(a0, a1));
+}
+
+template <int KB>
+void rows_tqp_l1_t(const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a, int nt, float* const* out, int r0,
+                   int r1) {
+    const int nb = n / 128;
+    constexpr size_t bsz = 2 + 8 * KB;
+    const uint32_t* ptab = tq_pair_table();
+    if (nt == 1) {
+        const TqAct* a0 = a[0];
+        float* o0 = out[0];
+        for (int r = r0; r < r1; ++r) {
+            const uint8_t* x = w + (size_t) r * row_bytes;
+            const uint8_t* x_next = (r + 1 < r1) ? (x + row_bytes) : x;
+            __m128 acc = _mm_setzero_ps();
+            for (int i = 0; i < nb; ++i) {
+                const uint8_t* blk = x + (size_t) i * bsz;
+                _mm_prefetch((const char*) (x_next + (size_t) i * bsz), _MM_HINT_T0);
+                const uint8_t* qs = blk + 2;
+                const uint64_t wrap = tq_wrap_tqp<KB>(qs);
+                const __m256i* q = (const __m256i*) (a0->q + 128 * i);
+                __m256i p[4];
+#pragma GCC unroll 4
+                for (int g = 0; g < 4; ++g) {
+                    const __m256i w0 = pairs8_l1<KB>(ptab, qs, wrap, 16 * g);
+                    const __m256i w1 = pairs8_l1<KB>(ptab, qs, wrap, 16 * g + 8);
+                    p[g] = _mm256_add_epi32(_mm256_madd_epi16(w0, _mm256_load_si256(q + 2 * g)),
+                                            _mm256_madd_epi16(w1, _mm256_load_si256(q + 2 * g + 1)));
+                }
+                const __m128 dx = _mm_set1_ps(tq_half_to_float(tq_ld16(blk)));
+                const __m128 sc = _mm_mul_ps(dx, _mm_loadu_ps(a0->d + 4 * i));
+                acc = _mm_fmadd_ps(_mm_cvtepi32_ps(reduce4_exact(p[0], p[1], p[2], p[3])), sc, acc);
+            }
+            alignas(16) float v[4];
+            _mm_store_ps(v, acc);
+            o0[r] = ((v[0] + v[1]) + (v[2] + v[3])) * (1.0f / 8192.0f);
+        }
+        return;
+    }
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* x = w + (size_t) r * row_bytes;
+        const uint8_t* x_next = (r + 1 < r1) ? (x + row_bytes) : x;
+        __m128 acc[kTqMaxTokens];
+        for (int t = 0; t < nt; ++t) acc[t] = _mm_setzero_ps();
+        for (int i = 0; i < nb; ++i) {
+            const uint8_t* blk = x + (size_t) i * bsz;
+            _mm_prefetch((const char*) (x_next + (size_t) i * bsz), _MM_HINT_T0);
+            const uint8_t* qs = blk + 2;
+            const uint64_t wrap = tq_wrap_tqp<KB>(qs);
+            __m256i wv[8];
+#pragma GCC unroll 4
+            for (int g = 0; g < 4; ++g) {
+                wv[2 * g] = pairs8_l1<KB>(ptab, qs, wrap, 16 * g);
+                wv[2 * g + 1] = pairs8_l1<KB>(ptab, qs, wrap, 16 * g + 8);
+            }
+            const __m128 dx = _mm_set1_ps(tq_half_to_float(tq_ld16(blk)));
+            for (int t = 0; t < nt; ++t) {
+                const __m256i* q = (const __m256i*) (a[t]->q + 128 * i);
+                __m256i p[4];
+#pragma GCC unroll 4
+                for (int g = 0; g < 4; ++g) {
+                    p[g] = _mm256_add_epi32(_mm256_madd_epi16(wv[2 * g], _mm256_load_si256(q + 2 * g)),
+                                            _mm256_madd_epi16(wv[2 * g + 1], _mm256_load_si256(q + 2 * g + 1)));
+                }
+                const __m128 sc = _mm_mul_ps(dx, _mm_loadu_ps(a[t]->d + 4 * i));
+                acc[t] = _mm_fmadd_ps(_mm_cvtepi32_ps(reduce4_exact(p[0], p[1], p[2], p[3])), sc, acc[t]);
+            }
+        }
+        for (int t = 0; t < nt; ++t) {
+            alignas(16) float v[4];
+            _mm_store_ps(v, acc[t]);
+            out[t][r] = ((v[0] + v[1]) + (v[2] + v[3])) * (1.0f / 8192.0f);
+        }
+    }
+}
+
+int tqp_l1_mode() {
+    static const int m = [] {
+        const char* v = std::getenv("STRATA_TQP_L1");
+        return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 1;
+    }();
+    return m;
+}
+
 }  // namespace
 
 void tq_rows_avx2_tqp(int kb, const uint8_t* w, size_t row_bytes, int n, const TqAct* const* a, int nt,
@@ -200,6 +316,12 @@ void tq_rows_avx2_tqp(int kb, const uint8_t* w, size_t row_bytes, int n, const T
         if (kb == 5) rows_tqp_fast_t<5>(w, row_bytes, n, a, nt, out, r0, r1);
         else if (kb == 6) rows_tqp_fast_t<6>(w, row_bytes, n, a, nt, out, r0, r1);
         else rows_tqp_fast_t<7>(w, row_bytes, n, a, nt, out, r0, r1);
+        return;
+    }
+    if (tqp_l1_mode() != 0) {
+        if (kb == 5) rows_tqp_l1_t<5>(w, row_bytes, n, a, nt, out, r0, r1);
+        else if (kb == 6) rows_tqp_l1_t<6>(w, row_bytes, n, a, nt, out, r0, r1);
+        else rows_tqp_l1_t<7>(w, row_bytes, n, a, nt, out, r0, r1);
         return;
     }
     if (kb == 5) rows_tqp_t<5>(w, row_bytes, n, a, nt, out, r0, r1);

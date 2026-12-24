@@ -1,0 +1,55 @@
+# Desktop & Max fallback: SC117 abliterated Qwen3.8-Flash-Next GSQ-RCO-IQ3_S + Q8_0 PLE (explicit pack_dir; no swapping)
+name = "flash-iq3s-abliterated"
+description = "Desktop & Max fallback: SC117 abliterated GSQ-RCO-IQ3_S + Q8_0 PLE"
+engine = "flash-next"
+model_name = "qwen3.8-flash-next-abliterated-iq3s"
+modes = ["desktop", "max"]
+reasoning_loop_recovery = "recover"
+
+native = "${WLLM_DATA_DIR}/models/qwen3.8-flash-next-abliterated/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-IQ3_S-00001-of-00002.gguf"
+pack_dir = "${WLLM_DATA_DIR}/packs/iq3_s.abliterated"
+ple_gguf = "${WLLM_DATA_DIR}/models/engram/Qwen3.8-Flash-Next-engram-Q8_0.gguf_file"
+expert_profile = "terminal/data/expert-profile.bin"
+hipblaslt_table = "tuning/gfx1101-flash-next-hipblaslt-100401.txt"
+vision_mmproj = "${WLLM_DATA_DIR}/models/mmproj-Qwen3.8-Flash-Next-BF16.gguf"
+
+[drafter]
+mode = "dflash2"
+model = "${WLLM_DATA_DIR}/dflash2/qwen3.8-flash-next-dflash2.q4_0-selq4.pack"
+vocab = "${WLLM_DATA_DIR}/dflash2/draft_vocab.bin"
+fallback = "none"
+spec = 6
+draft_conf = 0.5
+
+[cvec]
+file = "${WLLM_DATA_DIR}/models/cvec/Huihui-Qwen3.8-Flash-Next-refusal-direction-r.gguf"
+scale = 1.0
+layer_range = "4,44"
+mode = "project"
+dir = "per-layer"
+default_desktop = false
+default_max = false
+
+[env]
+
+[desktop]
+context = 262144
+kv = "int8"
+kv_resident = 20480
+vram_reserve_mib = 3072
+ram_budget_gib = 40.5
+ram_budget_vision_gib = 39.5
+pcie_frac = 0.25
+conv_cache_mib = 1024
+memguard_mib = 2500
+min_avail_budget_mib = 51000
+min_avail_mmap_mib = 24000
+
+[max]
+context = 262144
+kv = "int8"
+kv_resident = 20480
+vram_reserve_mib = 256
+pcie_frac = 0.25
+conv_cache_mib = 1792
+memguard_mib = 0

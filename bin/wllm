@@ -1,0 +1,831 @@
+#!/usr/bin/env python3
+"""wllm — lean launcher & lifecycle CLI for white (RX 7800 XT gfx1101, 64 GB RAM no-swap).
+
+Replaces Strata's 15.7K-line setup.py, strata_cli, pack-rename swapping, and 620-line bin/llm
+flag matrix with declarative profiles/*.toml + baked per-geometry white_defaults.hpp.
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+import tomllib
+import urllib.request
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+PROFILES_DIR = REPO_ROOT / "profiles"
+RUN_DIR = REPO_ROOT / ".run"
+LOGS_DIR = REPO_ROOT / "logs"
+VENV_PY = REPO_ROOT / ".venv/bin/python"
+TERMINAL_DIR = REPO_ROOT / "terminal"
+MEMGUARD_BIN = REPO_ROOT / "bin/wllm-memguard"
+BUILD_SCRIPT = REPO_ROOT / "scripts/build.sh"
+GUARD_UNIT = "wllm-memguard"
+
+ENGINE_BINARIES = {
+    "flash-next": REPO_ROOT / "build/white-flash-next/strata-flash-next",
+    "qwen4": REPO_ROOT / "build/white-qwen4/strata-qwen4",
+}
+VISION_BINARY = REPO_ROOT / "build/white-vision/bin/strata-vision"
+
+PROFILE_ALIASES = {
+    "gyro": "flash-gyro-l",
+    "gyro-l": "flash-gyro-l",
+    "gyro-l-abliterated": "flash-gyro-l",
+    "ud": "flash-ud-iq4xs",
+    "abliterated-ud": "flash-ud-iq4xs",
+    "unsloth": "flash-ud-iq4xs-unsloth",
+    "iq3s": "flash-iq3s",
+    "base": "flash-iq3s",
+    "abliterated": "flash-iq3s-abliterated",
+    "qwen4": "qwen4-iq3xxs",
+    "qwen4-iq3xxs": "qwen4-iq3xxs",
+    "qwen4-4bit": "qwen4-ap-q4kxl",
+    "qwen4-ap": "qwen4-ap-q4kxl",
+    "ap-q4kxl": "qwen4-ap-q4kxl",
+}
+
+DESKTOP_VRAM_MAX_MIB = 4096
+MAX_VRAM_LIMIT_MIB = 400
+DEFAULT_PORT = 8095
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(f"wllm: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def _load_local_env() -> None:
+    """Load optional KEY=VALUE pairs from .wllm-local.env and ~/.config/wllm/env (shell env wins)."""
+    for env_file in (REPO_ROOT / ".wllm-local.env", Path.home() / ".config/wllm/env"):
+        if not env_file.is_file():
+            continue
+        try:
+            for raw in env_file.read_text(encoding="utf-8").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].strip()
+                if "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip().strip('"').strip("'")
+                if k:
+                    os.environ.setdefault(k, os.path.expanduser(v))
+        except OSError:
+            continue
+    os.environ.setdefault("WLLM_DATA_DIR", str(REPO_ROOT / "data"))
+
+
+def resolve_path(val: str | None) -> str | None:
+    if not val:
+        return None
+    p = Path(os.path.expanduser(os.path.expandvars(val)))
+    if not p.is_absolute():
+        p = (REPO_ROOT / p).resolve()
+    return str(p)
+
+
+def vram_used_mib() -> int:
+    for p in sorted(glob.glob("/sys/class/drm/card*/device/mem_info_vram_used")):
+        try:
+            return int(Path(p).read_text().strip()) // (1024 * 1024)
+        except OSError:
+            pass
+    return -1
+
+
+def ram_avail_mib() -> int:
+    with open("/proc/meminfo") as f:
+        for line in f:
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) // 1024
+    return -1
+
+
+def min_ttl_ms() -> int:
+    try:
+        return int(Path("/sys/kernel/mm/lru_gen/min_ttl_ms").read_text().strip())
+    except OSError:
+        return -1
+
+
+def proc_running_exact(names: tuple[str, ...]) -> list[int]:
+    uid = os.getuid()
+    name_set = set(names)
+    # Linux truncates /proc/<pid>/comm to 15 chars ("strata-flash-next" -> "strata-flash-ne")
+    comm_set = name_set | {n[:15] for n in names}
+    found: list[int] = []
+    for ent in os.listdir("/proc"):
+        if not ent.isdigit():
+            continue
+        try:
+            if os.stat(f"/proc/{ent}").st_uid != uid:
+                continue
+            exe_name = ""
+            try:
+                exe_target = os.readlink(f"/proc/{ent}/exe")
+                if exe_target.endswith(" (deleted)"):
+                    exe_target = exe_target[:-10]
+                exe_name = os.path.basename(exe_target)
+            except OSError:
+                pass
+            if exe_name in name_set:
+                found.append(int(ent))
+                continue
+            comm = Path(f"/proc/{ent}/comm").read_text().strip()
+            if comm in comm_set:
+                found.append(int(ent))
+        except OSError:
+            continue
+    return found
+
+
+def active_server_pids(port: int) -> list[int]:
+    uid = os.getuid()
+    found: list[int] = []
+    port_s = str(port)
+    for ent in os.listdir("/proc"):
+        if not ent.isdigit():
+            continue
+        try:
+            if os.stat(f"/proc/{ent}").st_uid != uid:
+                continue
+            raw = Path(f"/proc/{ent}/cmdline").read_bytes()
+            argv = [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
+            if "serve.server" in argv and "--port" in argv:
+                idx = argv.index("--port")
+                if idx + 1 < len(argv) and argv[idx + 1] == port_s:
+                    found.append(int(ent))
+        except OSError:
+            continue
+    return found
+
+
+def hyprland_running() -> bool:
+    return subprocess.run(["pgrep", "-x", "Hyprland"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+
+def dm_active() -> bool:
+    for unit in ("greetd", "sddm", "gdm", "lightdm"):
+        if subprocess.run(["systemctl", "is-active", "-q", unit]).returncode == 0:
+            return True
+    return False
+
+
+def fetch_health(port: int) -> dict | None:
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as r:
+            return json.loads(r.read().decode())
+    except Exception:
+        return None
+
+
+def resolve_lan_api_key() -> str | None:
+    env_key = os.environ.get("WLLM_API_KEY", "").strip()
+    if env_key:
+        return env_key
+    key_file = Path.home() / ".config/wllm/api_key"
+    if key_file.is_file():
+        k = key_file.read_text().strip()
+        if k:
+            return k
+    return None
+
+
+def load_profile(name: str) -> dict:
+    canonical = PROFILE_ALIASES.get(name, name)
+    path = PROFILES_DIR / f"{canonical}.toml"
+    if not path.is_file():
+        avail = sorted(p.stem for p in PROFILES_DIR.glob("*.toml"))
+        die(f"unknown profile {name!r} (available: {', '.join(avail)})")
+    with open(path, "rb") as f:
+        prof = tomllib.load(f)
+    prof["_path"] = str(path)
+    return prof
+
+
+def build_runtime_config(
+    prof: dict,
+    mode: str,
+    *,
+    vision: bool,
+    cvec: bool | None,
+    context_override: int | None,
+    drafter_override: str | None,
+    draft_model_override: str | None,
+    spec_override: int | None,
+    draft_conf_override: float | None,
+    vram_reserve_override: int | None,
+    ram_budget_override: float | None,
+    use_mmap: bool,
+    local_only: bool,
+    port: int,
+    ab_env: list[str],
+    exact_ref: bool,
+    profile_verify: bool,
+    api_key: str | None,
+    log_path: str | None,
+) -> tuple[dict, dict]:
+    """Compile declarative TOML profile + CLI overrides into serve.server --config JSON."""
+    engine_key = prof["engine"]
+    exe = ENGINE_BINARIES.get(engine_key)
+    if exe is None:
+        die(f"unknown engine {engine_key!r} in {prof['_path']}")
+    if not exe.is_file():
+        die(f"engine binary missing: {exe} (run 'wllm build' first)")
+
+    mode_cfg = prof.get(mode)
+    if not mode_cfg or mode not in prof.get("modes", []):
+        die(f"profile {prof['name']!r} does not support {mode} mode (supported: {prof.get('modes')})")
+
+    pack_dir = resolve_path(prof.get("vision_pack_dir") if vision and prof.get("vision_pack_dir") else prof["pack_dir"])
+    native = resolve_path(prof["native"])
+    ple_gguf = resolve_path(prof.get("ple_gguf"))
+    expert_profile = resolve_path(prof.get("expert_profile"))
+    hipblaslt_table = resolve_path(prof.get("hipblaslt_table"))
+
+    for label, p in (("native weights", native), ("pack dir", pack_dir)):
+        if not p or not Path(p).exists():
+            die(f"{label} missing on disk: {p}")
+
+    tokenizer = str(Path(pack_dir) / "tokenizer")
+    if not Path(tokenizer).is_dir():
+        die(f"tokenizer directory missing inside pack: {tokenizer}")
+
+    context = context_override if context_override is not None else int(mode_cfg["context"])
+    if context <= 0:
+        die(f"--context must be positive, got {context}")
+    kv = str(mode_cfg.get("kv", "int8"))
+    kv_resident = int(mode_cfg.get("kv_resident", 20480))
+    vram_reserve = vram_reserve_override if vram_reserve_override is not None else int(mode_cfg["vram_reserve_mib"])
+    if vram_reserve < 0:
+        die(f"--vram-reserve must be >= 0, got {vram_reserve}")
+    if not (1 <= port <= 65535):
+        die(f"--port must be in 1..65535, got {port}")
+    conv_cache = int(mode_cfg.get("conv_cache_mib", 1024 if mode == "desktop" else 1792))
+    pcie_frac = mode_cfg.get("pcie_frac")
+
+    args: list[str] = [
+        "--pack", pack_dir,
+        "--native", native,
+    ]
+    if ple_gguf:
+        if not Path(ple_gguf).is_file():
+            die(f"PLE GGUF missing: {ple_gguf}")
+        args += ["--ple-gguf", ple_gguf]
+    if expert_profile and Path(expert_profile).is_file():
+        args += ["--expert-profile", expert_profile]
+
+    prefill_chunk = str(mode_cfg.get("prefill", "auto"))
+    args += [
+        "--expert-cache", "auto",
+        "--vram-reserve-mib", str(vram_reserve),
+        "--prefill", prefill_chunk,
+        "--max-context", str(context),
+        "--kv", kv,
+        "--kv-resident", str(kv_resident),
+        "--conversation-cache-mib", str(conv_cache),
+    ]
+    trained_ctx = int(prof.get("trained_context", 262144))
+    if context > trained_ctx:
+        rope_scale = context / trained_ctx
+        args += ["--rope-scaling", "yarn", "--rope-scale", f"{rope_scale:g}"]
+
+    budget_gib: float | None = None
+    if use_mmap:
+        args.append("--mmap-experts")
+    else:
+        if ram_budget_override is not None:
+            if ram_budget_override <= 0:
+                die(f"--ram-budget must be > 0, got {ram_budget_override}")
+            budget_gib = ram_budget_override
+        elif vision and "ram_budget_vision_gib" in mode_cfg:
+            budget_gib = float(mode_cfg["ram_budget_vision_gib"])
+        elif "ram_budget_gib" in mode_cfg:
+            budget_gib = float(mode_cfg["ram_budget_gib"])
+        if budget_gib is not None:
+            args += ["--resident-budget-gib", f"{budget_gib:g}"]
+
+    if pcie_frac is not None and not use_mmap:
+        args += ["--pcie-frac", str(pcie_frac)]
+
+    # Drafter
+    draft_cfg = prof.get("drafter") or {}
+    draft_mode = drafter_override or draft_cfg.get("mode", "off")
+    if draft_model_override and draft_mode != "dflash2":
+        die(f"--draft-model only applies when drafter is 'dflash2' (got drafter={draft_mode!r})")
+    if draft_mode == "dflash2":
+        dmodel = resolve_path(draft_model_override or draft_cfg.get("model"))
+        dvocab = resolve_path(draft_cfg.get("vocab"))
+        if not dmodel or not Path(dmodel).is_file():
+            die(f"DFlash2 drafter pack missing: {dmodel}")
+        args += ["--draft", "dflash2", "--draft-model", dmodel]
+        if draft_cfg.get("fallback"):
+            args += ["--draft-fallback", str(draft_cfg["fallback"])]
+        if dvocab and Path(dvocab).is_file():
+            args += ["--mtp-draft-vocab", dvocab]
+        if draft_cfg.get("tap"):
+            args += ["--draft-tap", str(draft_cfg["tap"])]
+        spec_val = spec_override if spec_override is not None else draft_cfg.get("spec")
+        conf_val = draft_conf_override if draft_conf_override is not None else draft_cfg.get("draft_conf")
+        if spec_val is not None:
+            if spec_val < 2:
+                die(f"--spec must be >= 2 for native packs, got {spec_val}")
+            args += ["--spec", str(spec_val)]
+        if conf_val is not None:
+            args += ["--draft-conf", str(conf_val)]
+    elif draft_mode == "mtp":
+        mtp_dir = resolve_path(draft_cfg.get("mtp_dir"))
+        if not mtp_dir or not Path(mtp_dir).is_dir():
+            die(f"profile {prof['name']!r} has no MTP drafter directory on disk (mtp_dir={mtp_dir!r})")
+        args += ["--mtp", mtp_dir]
+        dvocab = resolve_path(draft_cfg.get("vocab"))
+        if dvocab and Path(dvocab).is_file():
+            args += ["--mtp-draft-vocab", dvocab]
+        default_spec = draft_cfg.get("mtp_spec", draft_cfg.get("spec") if draft_cfg.get("mode") == "mtp" else 4)
+        default_conf = draft_cfg.get("mtp_draft_conf", draft_cfg.get("draft_conf") if draft_cfg.get("mode") == "mtp" else 0.50)
+        spec_val = spec_override if spec_override is not None else default_spec
+        conf_val = draft_conf_override if draft_conf_override is not None else default_conf
+        if spec_val is not None:
+            if spec_val < 2:
+                die(f"--spec must be >= 2 for native packs, got {spec_val}")
+            args += ["--spec", str(spec_val)]
+        if conf_val is not None:
+            args += ["--draft-conf", str(conf_val)]
+    elif draft_mode == "off":
+        # Native IQ packs require --spec >= 2; omitting --draft/--mtp disables neural drafting.
+        args += ["--spec", "2"]
+    else:
+        die(f"unknown drafter mode {draft_mode!r} (use dflash2 | mtp | off)")
+
+    # Control vector
+    cvec_cfg = prof.get("cvec") or {}
+    cvec_on = cvec if cvec is not None else bool(cvec_cfg.get(f"default_{mode}", False))
+    if cvec_on:
+        cfile = resolve_path(cvec_cfg.get("file"))
+        if not cfile or not Path(cfile).is_file():
+            die(f"cvec file missing: {cfile} (pass --no-cvec to run without it)")
+        scale = cvec_cfg.get("scale", 1.0)
+        lr_parts = [p.strip() for p in str(cvec_cfg["layer_range"]).replace(",", " ").split() if p.strip()]
+        args += [
+            "--control-vector-scaled", f"{cfile}:{scale}",
+            "--control-vector-layer-range", *lr_parts,
+            "--cvec-mode", str(cvec_cfg.get("mode", "project")),
+            "--cvec-dir", str(cvec_cfg.get("dir", "per-layer")),
+        ]
+
+    # Environment (minimal: almost everything is baked in white_defaults.hpp!)
+    env: dict[str, str] = {}
+    if hipblaslt_table and Path(hipblaslt_table).is_file():
+        env["STRATA_HIPBLASLT_TUNING"] = hipblaslt_table
+        env["STRATA_HIPBLASLT_VERBOSE"] = "1"
+    for k, v in (prof.get("env") or {}).items():
+        env[str(k)] = str(v)
+    if use_mmap:
+        env.setdefault("STRATA_ADAPT_OVERLAP", "1")
+        env["STRATA_ADAPT_FETCH"] = "0"
+        env["STRATA_ADAPT_FETCH_RESIDENT"] = "0"
+    if exact_ref:
+        env["STRATA_EXACT_REF"] = "1"
+    if profile_verify:
+        env["STRATA_VERIFY_PROFILE"] = "1"
+    for item in ab_env:
+        if "=" not in item:
+            die(f"--ab-env expects KEY=VAL, got {item!r}")
+        k, v = item.split("=", 1)
+        env[k] = v
+
+    cfg: dict = {
+        "name": f"{prof['name']}-{mode}",
+        "exe": str(exe),
+        "backend": "hip",
+        "args": args,
+        "env": env,
+        "tokenizer": tokenizer,
+        "model_name": prof["model_name"],
+        "drafting": "manual",
+        "host": "127.0.0.1" if local_only else "0.0.0.0",
+        "port": port,
+    }
+    if prof.get("family"):
+        cfg["family"] = prof["family"]
+    if prof.get("reasoning_loop_recovery"):
+        cfg["reasoning_loop_recovery"] = prof["reasoning_loop_recovery"]
+    if prof.get("sampling_defaults"):
+        cfg["sampling"] = dict(prof["sampling_defaults"])
+    if log_path:
+        cfg["log"] = log_path
+    if not local_only and api_key:
+        cfg["api_key"] = api_key
+
+    # Optional CPU vision reader (0 VRAM)
+    if vision:
+        mmproj = resolve_path(prof.get("vision_mmproj"))
+        if not mmproj or not Path(mmproj).is_file():
+            die(f"vision mmproj missing: {mmproj}")
+        if not VISION_BINARY.is_file():
+            die(f"strata-vision binary missing: {VISION_BINARY} (run 'wllm build vision')")
+        cfg["args"].append("--vision")
+        cfg["vision"] = {
+            "exe": str(VISION_BINARY),
+            "cpu_exe": str(VISION_BINARY),
+            "mmproj": mmproj,
+            "model": native,
+            "gpu": False,
+            "threads": 8,
+        }
+
+    meta = {
+        "mode": mode,
+        "budget_gib": budget_gib,
+        "use_mmap": use_mmap,
+        "vram_reserve_mib": vram_reserve,
+        "draft_mode": draft_mode,
+        "cvec_on": cvec_on,
+        "vision": vision,
+        "memguard_mib": int(mode_cfg.get("memguard_mib", 0)),
+        "native": native,
+    }
+    return cfg, meta
+
+
+def write_private_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        f = os.fdopen(fd, "w")
+    except Exception:
+        os.close(fd)
+        raise
+    with f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+
+
+def stop_memguard() -> None:
+    subprocess.run(["systemctl", "--user", "stop", GUARD_UNIT], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def start_memguard(floor_mib: int) -> None:
+    stop_memguard()
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    guard_log = LOGS_DIR / "wllm-memguard.log"
+    res = subprocess.run([
+        "systemd-run", "--user", "--quiet", f"--unit={GUARD_UNIT}", "--collect",
+        "--", str(MEMGUARD_BIN), str(guard_log), str(floor_mib),
+    ])
+    if res.returncode != 0:
+        die(f"failed to start {GUARD_UNIT} watchdog (refusing to lock RAM without guard)")
+
+
+def cmd_serve(args: argparse.Namespace, mode: str) -> None:
+    default_prof = "flash-gyro-l" if mode == "desktop" else "flash-ud-iq4xs"
+    prof = load_profile(args.profile or default_prof)
+    mode_cfg = prof.get(mode)
+    if not mode_cfg or mode not in prof.get("modes", []):
+        die(f"profile {prof['name']!r} does not support {mode} mode")
+
+    avail = ram_avail_mib()
+    vram = vram_used_mib()
+    use_mmap = bool(args.mmap)
+    if mode == "desktop" and not use_mmap and "ram_budget_gib" in mode_cfg:
+        min_budget = int(mode_cfg.get("min_avail_budget_mib", 51000))
+        if avail >= 0 and avail < min_budget and not args.dry_run and not args.dump_config:
+            print(f"wllm: {avail} MiB RAM available (< {min_budget}); falling back to mmap mode", file=sys.stderr)
+            use_mmap = True
+
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    log_path = str(LOGS_DIR / "server.log")
+    local_only = bool(args.local or args.dump_config)
+    api_key = None if local_only else resolve_lan_api_key()
+    if not local_only and not api_key and not args.dry_run:
+        die("LAN mode requires an API key (set WLLM_API_KEY or write ~/.config/wllm/api_key; or pass --local)")
+
+    cfg, meta = build_runtime_config(
+        prof,
+        mode,
+        vision=bool(args.vision),
+        cvec=args.cvec,
+        context_override=args.context,
+        drafter_override=args.drafter,
+        draft_model_override=args.draft_model,
+        spec_override=args.spec,
+        draft_conf_override=args.draft_conf,
+        vram_reserve_override=args.vram_reserve,
+        ram_budget_override=args.ram_budget,
+        use_mmap=use_mmap,
+        local_only=local_only,
+        port=args.port,
+        ab_env=args.ab_env or [],
+        exact_ref=bool(args.exact_ref),
+        profile_verify=bool(args.profile_verify),
+        api_key=api_key,
+        log_path=None if args.dump_config else log_path,
+    )
+
+    if args.dump_config:
+        out = Path(args.dump_config)
+        write_private_json(out, cfg)
+        print(f"wllm: wrote benchmark config to {out}")
+        return
+
+    if args.dry_run:
+        redacted = dict(cfg)
+        if "api_key" in redacted:
+            redacted["api_key"] = "<REDACTED>"
+        print(json.dumps(redacted, indent=2))
+        return
+
+    # Pre-flight safety guards
+    if fetch_health(args.port):
+        die(f"server already responding on :{args.port} — run 'wllm down' first")
+    existing = proc_running_exact(("strata-flash-next", "strata-qwen4", "strata-host", "strata"))
+    if existing:
+        die(f"existing engine process(es) running ({existing}) — run 'wllm down' first")
+
+    if mode == "max":
+        if hyprland_running() or dm_active():
+            die("max mode runs logged out only (log out of your desktop session and stop your display manager over SSH). Use 'wllm desktop' while logged in.")
+        if vram >= MAX_VRAM_LIMIT_MIB:
+            die(f"VRAM used is {vram} MiB (>= {MAX_VRAM_LIMIT_MIB} MiB limit for max mode); wait or stop desktop compositor.")
+    else:
+        if vram > DESKTOP_VRAM_MAX_MIB:
+            die(f"desktop holds {vram} MiB VRAM (> {DESKTOP_VRAM_MAX_MIB} MiB); close VRAM-heavy apps first.")
+        min_mmap = int(mode_cfg.get("min_avail_mmap_mib", 24000))
+        if avail < min_mmap:
+            die(f"only {avail} MiB RAM available (need >= {min_mmap} MiB for desktop mode).")
+        # Kernel OOM killer picks engine first
+        try:
+            Path("/proc/self/oom_score_adj").write_text("1000\n")
+        except OSError:
+            pass
+
+    # MGLRU check
+    ttl = min_ttl_ms()
+    if ttl != 0 and ttl != -1:
+        print(f"wllm: warning: /sys/kernel/mm/lru_gen/min_ttl_ms={ttl} (expected 0); warming first shard", file=sys.stderr)
+        subprocess.run(["dd", f"if={meta['native']}", "of=/dev/null", "bs=16M", "status=none"], check=False)
+        time.sleep(2)
+
+    os.sync()
+
+    # Memory watchdog for RAM-budgeted launches
+    guard_started = False
+    if meta["memguard_mib"] > 0 and not use_mmap:
+        start_memguard(meta["memguard_mib"])
+        guard_started = True
+
+    cfg_path = RUN_DIR / "current.json"
+    write_private_json(cfg_path, cfg)
+
+    tier_desc = "mmap" if use_mmap else (f"RAM-budget {meta['budget_gib']:g} GiB" if meta["budget_gib"] else "full RAM arena")
+    guard_note = f", guard<{meta['memguard_mib']} MiB" if guard_started else ""
+    print(
+        f"wllm: {prof['name']} ({mode}, {tier_desc}, reserve={meta['vram_reserve_mib']} MiB, "
+        f"drafter={meta['draft_mode']}, cvec={'on' if meta['cvec_on'] else 'off'}, "
+        f"vision={'cpu' if meta['vision'] else 'off'}, port={args.port}, "
+        f"vram_used={vram} MiB, ram_avail={avail} MiB{guard_note})",
+        flush=True,
+    )
+
+    server_cmd = [
+        str(VENV_PY), "-m", "serve.server",
+        "--engine", "strata",
+        "--config", str(cfg_path),
+        "--host", cfg["host"],
+        "--port", str(args.port),
+        "--offline",
+    ]
+    run_env = os.environ.copy()
+    run_env["PYTHONPATH"] = str(TERMINAL_DIR)
+    run_env["PYTHONUNBUFFERED"] = "1"
+    run_env.setdefault("STRATA_DROP_CACHE_ON_EXIT", "1")
+
+    if mode == "desktop":
+        cmd = [
+            "systemd-run", "--user", "--scope", "--collect",
+            f"--description=wllm desktop ({prof['name']})",
+            "--", *server_cmd,
+        ]
+    else:
+        cmd = server_cmd
+
+    rc = 0
+    try:
+        rc = subprocess.run(cmd, cwd=str(REPO_ROOT), env=run_env).returncode
+    except KeyboardInterrupt:
+        rc = 130
+    finally:
+        if guard_started and not fetch_health(args.port):
+            stop_memguard()
+    sys.exit(rc)
+
+
+def cmd_down(args: argparse.Namespace) -> None:
+    stop_memguard()
+    engine_names = ("strata-flash-next", "strata-qwen4", "strata-host", "strata-vision")
+    srv_pids = active_server_pids(args.port)
+    eng_pids = proc_running_exact(engine_names)
+    if not srv_pids and not eng_pids:
+        print("wllm: nothing running")
+        return
+    # Signal serve.server first so it sends QUIT to the engine and runs STRATA_DROP_CACHE_ON_EXIT cleanly.
+    initial = srv_pids if srv_pids else eng_pids
+    for pid in sorted(set(initial)):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    deadline = time.time() + 10.0
+    eng_signaled = not bool(srv_pids)
+    while time.time() < deadline:
+        rem_srv = active_server_pids(args.port)
+        rem_eng = proc_running_exact(engine_names)
+        if not rem_srv and not rem_eng:
+            print("wllm: stopped")
+            return
+        if not rem_srv and rem_eng and not eng_signaled:
+            eng_signaled = True
+            for pid in sorted(set(rem_eng)):
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+        time.sleep(0.25)
+    for pid in sorted(set(active_server_pids(args.port) + proc_running_exact(engine_names))):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    print("wllm: force-stopped")
+
+
+def cmd_status(args: argparse.Namespace) -> None:
+    vram = vram_used_mib()
+    avail = ram_avail_mib()
+    ttl = min_ttl_ms()
+    mode = "Desktop" if hyprland_running() else "Max/TTY"
+    print(f"white ({mode}): VRAM used={vram} MiB  RAM avail={avail} MiB  min_ttl_ms={ttl}")
+    h = fetch_health(args.port)
+    if h:
+        print(f"serving :{args.port}: model={h.get('model')}  family={h.get('family')}  max_context={h.get('max_context')}")
+    else:
+        print(f"serving :{args.port}: down")
+    eng = proc_running_exact(("strata-flash-next", "strata-qwen4", "strata-host", "strata"))
+    if eng:
+        print(f"engine pids: {eng}")
+
+
+def cmd_profiles(_args: argparse.Namespace) -> None:
+    for p in sorted(PROFILES_DIR.glob("*.toml")):
+        with open(p, "rb") as f:
+            d = tomllib.load(f)
+        modes = "/".join(d.get("modes", []))
+        native = resolve_path(d.get("native"))
+        pack_dir = resolve_path(d.get("pack_dir"))
+        ple_gguf = resolve_path(d.get("ple_gguf"))
+        dr = d.get("drafter") or {}
+        dmode = dr.get("mode", "off")
+        missing = []
+        if not native or not Path(native).is_file():
+            missing.append("weights")
+        if not pack_dir or not (Path(pack_dir) / "tokenizer").is_dir():
+            missing.append("pack")
+        if ple_gguf and not Path(ple_gguf).is_file():
+            missing.append("ple")
+        if dmode == "dflash2":
+            dm = resolve_path(dr.get("model"))
+            if not dm or not Path(dm).is_file():
+                missing.append("drafter")
+        elif dmode == "mtp":
+            md = resolve_path(dr.get("mtp_dir"))
+            if not md or not Path(md).is_dir():
+                missing.append("mtp")
+        mark = "ready" if not missing else f"missing:{','.join(missing)}"
+        print(f"{d['name']:24s} [{d['engine']:10s}] ({modes:11s}) [{mark:14s}]  {d.get('description', '')}")
+
+
+def cmd_logs(args: argparse.Namespace) -> None:
+    log_path = LOGS_DIR / "server.log"
+    if not log_path.is_file():
+        die(f"no log yet ({log_path})")
+    cmd = ["tail", f"-n{args.lines}"]
+    if args.follow:
+        cmd.append("-f")
+    cmd.append(str(log_path))
+    os.execvp("tail", cmd)
+
+
+def cmd_build(args: argparse.Namespace) -> None:
+    cmd = [str(BUILD_SCRIPT), args.target]
+    if args.parity:
+        cmd.append("--parity")
+    if args.q4_parity:
+        cmd.append("--q4-parity")
+    if args.clean:
+        cmd.append("--clean")
+    sys.exit(subprocess.run(cmd).returncode)
+
+
+def cmd_show_key(_args: argparse.Namespace) -> None:
+    cfg_path = RUN_DIR / "current.json"
+    if cfg_path.is_file():
+        try:
+            k = json.loads(cfg_path.read_text()).get("api_key")
+            if k:
+                print(k)
+                return
+        except Exception:
+            pass
+    k = resolve_lan_api_key()
+    if k:
+        print(k)
+        return
+    die("no API key configured", code=5)
+
+
+def cmd_test(_args: argparse.Namespace) -> None:
+    rc1 = subprocess.run([str(BUILD_SCRIPT), "white-flash-next", "--parity"]).returncode
+    rc2 = subprocess.run([str(BUILD_SCRIPT), "white-qwen4", "--parity", "--q4-parity"]).returncode
+    sys.exit(rc1 or rc2)
+
+
+def add_serve_flags(sp: argparse.ArgumentParser) -> None:
+    sp.add_argument("profile", nargs="?", help="profile name or alias (see 'wllm profiles')")
+    sp.add_argument("--vision", action=argparse.BooleanOptionalAction, default=False, help="enable CPU strata-vision reader (0 VRAM)")
+    sp.add_argument("--cvec", action=argparse.BooleanOptionalAction, default=None, help="override profile refusal control vector on/off")
+    sp.add_argument("--context", type=int, default=None, help="override --max-context tokens")
+    sp.add_argument("--drafter", choices=["dflash2", "mtp", "off"], default=None, help="override drafter mode")
+    sp.add_argument("--draft-model", default=None, help="override DFlash2 .pack file path")
+    sp.add_argument("--spec", type=int, default=None, help="override speculative draft length")
+    sp.add_argument("--draft-conf", type=float, default=None, help="override draft confidence threshold")
+    sp.add_argument("--vram-reserve", type=int, default=None, help="override --vram-reserve-mib")
+    sp.add_argument("--ram-budget", type=float, default=None, help="override --resident-budget-gib")
+    sp.add_argument("--mmap", action="store_true", help="force mmap-experts fallback")
+    sp.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"HTTP port (default {DEFAULT_PORT})")
+    sp.add_argument("--local", action="store_true", help="bind 127.0.0.1 without API key")
+    sp.add_argument("--dry-run", action="store_true", help="print resolved server config JSON and exit")
+    sp.add_argument("--dump-config", metavar="PATH", help="write local-mode server config JSON for benchmarking")
+    sp.add_argument("--ab-env", action="append", metavar="KEY=VAL", help="hill-climb env override (repeatable)")
+    sp.add_argument("--exact-ref", action="store_true", help="disable rounding-changing WMMA/lossy paths (STRATA_EXACT_REF=1)")
+    sp.add_argument("--profile-verify", action="store_true", help="enable per-op verify timing (STRATA_VERIFY_PROFILE=1)")
+
+
+def main() -> None:
+    _load_local_env()
+    ap = argparse.ArgumentParser(prog="wllm", description="white RX 7800 XT local LLM launcher")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sp_desk = sub.add_parser("desktop", help="start model in Desktop mode (logged in)")
+    add_serve_flags(sp_desk)
+    sp_desk.set_defaults(fn=lambda a: cmd_serve(a, "desktop"))
+
+    sp_up = sub.add_parser("up", help="start model in Max mode (logged out, display manager stopped)")
+    add_serve_flags(sp_up)
+    sp_up.set_defaults(fn=lambda a: cmd_serve(a, "max"))
+
+    sp_down = sub.add_parser("down", help="stop running server, engine, and memory guard")
+    sp_down.add_argument("--port", type=int, default=DEFAULT_PORT)
+    sp_down.set_defaults(fn=cmd_down)
+
+    sp_st = sub.add_parser("status", help="show VRAM, RAM, min_ttl_ms, and server status")
+    sp_st.add_argument("--port", type=int, default=DEFAULT_PORT)
+    sp_st.set_defaults(fn=cmd_status)
+
+    sp_pr = sub.add_parser("profiles", help="list declarative model profiles")
+    sp_pr.set_defaults(fn=cmd_profiles)
+
+    sp_log = sub.add_parser("logs", help="inspect server.log")
+    sp_log.add_argument("-n", "--lines", type=int, default=60)
+    sp_log.add_argument("-f", "--follow", action="store_true")
+    sp_log.set_defaults(fn=cmd_logs)
+
+    sp_bld = sub.add_parser("build", help="build white engines/vision (nice -n 10 -j 6)")
+    sp_bld.add_argument("target", nargs="?", default="all", choices=["white-flash-next", "white-qwen4", "vision", "all"])
+    sp_bld.add_argument("--parity", action="store_true")
+    sp_bld.add_argument("--q4-parity", action="store_true")
+    sp_bld.add_argument("--clean", action="store_true")
+    sp_bld.set_defaults(fn=cmd_build)
+
+    sp_tst = sub.add_parser("test", help="run parity suites on both engines")
+    sp_tst.set_defaults(fn=cmd_test)
+
+    sp_key = sub.add_parser("show-key", help="print active LAN API key (for agent harnesses)")
+    sp_key.set_defaults(fn=cmd_show_key)
+
+    args = ap.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -4589,6 +4589,8 @@ class Service:
                  fit_max_tokens: bool = True):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
+        # #10018: thinking of latest replies keyed by answer/tool-call text alongside the end of the prompt it answered
+        self.recent_reasoning: collections.OrderedDict[str, list[tuple[str, str]]] = collections.OrderedDict()
         self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
         self.strict_model: bool = os.environ.get("STRATA_STRICT_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
@@ -5972,15 +5974,21 @@ class Service:
         A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
+        return self._encode_prompt(messages, tools, kwargs, store)[0]
+
+    def _encode_prompt(self, messages, tools, kwargs, store: bool = True) -> tuple[list[int], bool]:
+        """Return prompt IDs and whether the template already closed reasoning (#11216)."""
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
         prompt = self.render_prompt(marked, marked_tools, kwargs)
+        closed = prompt.rstrip().endswith(THINK_END)
         plain = ()
         if changed:
             prompt, plain = unmark_think_literals(prompt, self.literals)
         if self.prompts is not None:            # #567: only what follows the last special shared with a recent prompt
-            return self.prompts.encode(prompt, plain, store)
-        return self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
+            return self.prompts.encode(prompt, plain, store), closed
+        ids = self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
             self.tok.encode(prompt, parse_special=True)
+        return ids, closed
 
     @contextlib.contextmanager
     def _turn(self, cancel=None):
@@ -6067,8 +6075,17 @@ class Service:
         if getattr(self, "ling32", False):   # the thinking switch is always explicit (the template's own default is ON): the request's, else the config's `thinking`
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
         fetched = self._note_unreadable_tool_images(messages, cancel)
-        ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
-        if force and (not thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
+        self._restore_reasoning(messages, log=kwargs.get("enable_thinking") is not False)
+        ids, closed = self._encode_prompt(messages, tools, kwargs)
+        encoded_ids = ids
+        thinking = thinking_enabled(kwargs)
+        if thinking:
+            thinking = not closed
+            if self.parser_cls is JsonOutputParser:
+                source = getattr(self.template, "source", None)
+                if isinstance(source, str) and "<think>" not in source and "[THINK]" not in source:
+                    thinking = False
+        if force and (not thinking or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
             ids = ids + self.tok.encode(force, parse_special=True)
         self.embeddings.path = None
         self.embeddings.keys = None
@@ -6264,7 +6281,7 @@ class Service:
             if isinstance(req, dict):
                 req["strata_effort"] = word      # (the default budget of this level: reasoning_budget)
             return ids, level > 0.0 and not force, max_new
-        return ids, thinking_enabled(kwargs), max_new
+        return ids, thinking, max_new
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
 
@@ -6417,6 +6434,78 @@ class Service:
                   f"{el:.0f} s", flush=True)
         return now
 
+    @staticmethod
+    def _answer_key(content, calls=()) -> str:
+        """#10018: an assistant turn's answer text and its tool calls (name and arguments), as written or echoed back."""
+        if isinstance(content, list):
+            content = "".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
+        text = content.strip() if isinstance(content, str) else ""
+        norm = []
+        for c in calls or ():
+            if hasattr(c, "name") and hasattr(c, "arguments"):
+                name, args = c.name, c.arguments
+            elif isinstance(c, dict):
+                f = c.get("function") if isinstance(c.get("function"), dict) else c
+                name, args = f.get("name"), f.get("arguments")
+            else:
+                continue
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except ValueError:
+                    pass
+            norm.append([name, args])
+        return text + ("\n\0" + json.dumps(norm, sort_keys=True, ensure_ascii=False) if norm else "")
+
+    def _remember_reasoning(self, ids, thinking, content, calls, reasoning):
+        """#10018: keep a finished reply's thinking keyed by its answer alongside the decoded end of its prompt."""
+        key = self._answer_key(content, calls)
+        if key and not reasoning and thinking:
+            print(f"[strata] reasoning not remembered: the reply ({len(key)} chars) had no thinking", flush=True)
+        if not key or not reasoning:
+            return
+        written = self.recent_reasoning.setdefault(key, [])
+        written.append((self.tok.decode(ids[-160:]), reasoning))
+        del written[:-32]
+        self.recent_reasoning.move_to_end(key)
+        while len(self.recent_reasoning) > 4096:
+            self.recent_reasoning.popitem(last=False)
+
+    def _restore_reasoning(self, messages, log=True):
+        """#10018: restore reasoning_content dropped by OpenAI clients so multi-turn prompts reuse the KV prefix."""
+        if not self.recent_reasoning:
+            return
+        for i, m in enumerate(messages):
+            if m.get("role") != "assistant" or (m.get("reasoning_content") or "").strip():
+                continue
+            key = self._answer_key(m.get("content"), m.get("tool_calls"))
+            r = self._reasoning_for(self.recent_reasoning.get(key), messages[i - 1] if i else None)
+            if r:
+                m["reasoning_content"] = r
+                self.recent_reasoning.move_to_end(key)
+            elif log and key and m is messages[-2 if len(messages) > 1 else -1]:
+                best = max(self.recent_reasoning, key=lambda k: len(os.path.commonprefix([k, key])))
+                n = len(os.path.commonprefix([best, key]))
+                print(f"[strata] reasoning not restored: the previous answer ({len(key)} chars) matches none of the "
+                      f"last {len(self.recent_reasoning)}; nearest ({len(best)} chars) differs at char {n}: "
+                      f"sent {key[n:n + 40]!r}, written {best[n:n + 40]!r}", flush=True)
+
+    @staticmethod
+    def _reasoning_for(written, before):
+        if not written or before is None:
+            return None
+        text = before.get("content")
+        if isinstance(text, list):
+            text = "".join(p.get("text", "") for p in text if isinstance(p, dict) and p.get("type") == "text")
+        tail = text.strip()[-48:] if isinstance(text, str) else ""
+        if not tail:
+            return None
+        for ctx, r in reversed(written):
+            at = ctx.rfind(tail)
+            if at >= 0 and len(ctx) - at - len(tail) <= 80:
+                return r
+        return None
+
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
             declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
         """The request's events (see _run); with "prevent_sleep" in the config, the PC stays awake while it runs or waits."""
@@ -6434,7 +6523,15 @@ class Service:
                 gate.acquire(getattr(cancel, "_strata_key", None), cancel=cancel,
                              deadline=None if self.queue_timeout_s is None else time.monotonic() + self.queue_timeout_s)
                 counted = True
-            yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred)
+            reasoning, content, calls = [], [], []
+            for item in self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred):
+                if item[0] == "event" and item[1].kind in ("reasoning", "content"):
+                    (reasoning if item[1].kind == "reasoning" else content).append(item[1].text or "")
+                elif item[0] == "event" and item[1].kind == "tool_call" and item[1].call is not None:
+                    calls.append(item[1].call)
+                elif item[0] == "done":
+                    self._remember_reasoning(ids, thinking, "".join(content), calls, "".join(reasoning).strip())
+                yield item
         finally:
             if counted:
                 gate.release(getattr(cancel, "_strata_key", None))
@@ -6525,6 +6622,15 @@ class Service:
                     i for i, ty in enumerate(types)
                     if ty == 3 and i < len(toks) and toks[i] in inkling_dialect.ALL_CHANNEL_TAGS
                 }
+        think_end_special_id = None
+        if self.family == "qwen4" and hasattr(parser, "feed_token") and getattr(self, "think_end", None):
+            try:
+                te_special = self.tok.encode(self.think_end, parse_special=True)
+                te_plain = self.tok.encode(self.think_end, parse_special=False)
+                if len(te_special) == 1 and te_special != te_plain:
+                    think_end_special_id = te_special[0]
+            except Exception:                           # noqa: BLE001
+                think_end_special_id = None
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
         thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
@@ -6534,8 +6640,8 @@ class Service:
         # the names the parser takes as declared: the request's tools and those its history called (#4663)
         declared = [t.get("name") for t in with_history_tools(tools, sampling) or []
                     if isinstance(t, dict) and isinstance(t.get("name"), str)]
-        # (a): armed for a request with tools, across OutputParser, JsonOutputParser, Hy4OutputParser and InklingOutputParser
-        hold = ToolMarkupHold(bool(self.tool_markup_retry and declared and self.family is None
+        # (a): armed for a request with tools on Qwen3.8 / Qwen4 (issue #8112: family == "qwen4" must also arm)
+        hold = ToolMarkupHold(bool(self.tool_markup_retry and declared and self.family in (None, "qwen4")
                                    and issubclass(self.parser_cls, OutputParser)))
         parser_done, markup_retried = False, None
 
@@ -6765,6 +6871,8 @@ class Service:
                                 tail = (tail + piece)[-2:]
                                 if inkling_special_ids is not None:
                                     evs = cut(parser.feed_token(piece, is_special=(t in inkling_special_ids)))
+                                elif think_end_special_id is not None:
+                                    evs = cut(parser.feed_token(piece, is_special=(t == think_end_special_id)))
                                 else:
                                     evs = cut(parser.feed(piece))
                                 self._note(n, evs, st, rate)
@@ -8041,178 +8149,7 @@ def make_handler(svc: Service):
                 return
             if path == "/v1/telemetry":
                 if self._authorized_telemetry():
-                    from strata_cli.client import normalize_legacy
-                    snapshot = normalize_legacy(svc.metrics(), svc.v1_status())
-                    snapshot["source"] = "server-v1"
-                    snapshot["work"]["slots_requested"] = getattr(svc, "requested_slots", None)
-                    # Keep /metrics' established slot shape intact; enrich only this versioned contract.
-                    replica_engines = (getattr(svc.engine, "engines", None)
-                                       if hasattr(svc.engine, "replica_view") else None)
-                    if replica_engines:
-                        groups, live_slots, replica_by_slot = [], [], []
-                        group_base = 0
-                        all_batched = True
-                        for replica, child in enumerate(replica_engines):
-                            count = int(getattr(child, "batch", 0) or 0)
-                            all_batched = all_batched and count > 0
-                            count = max(1, count)
-                            child_groups = getattr(child, "slot_group", [])
-                            child_live = getattr(child, "slot_live", [])
-                            for local in range(count):
-                                group = child_groups[local] if local < len(child_groups) else None
-                                groups.append(group_base + group if type(group) is int and group >= 0 else None)
-                                live_slots.append(child_live[local] if local < len(child_live) else None)
-                                replica_by_slot.append(replica)
-                            group_base += int(getattr(child, "slot_groups", 0) or 0)
-                        snapshot["work"]["groups"] = group_base if all_batched and group_base > 0 else None
-                    else:
-                        groups = getattr(svc.engine, "slot_group", [])
-                        live_slots = getattr(svc.engine, "slot_live", [])
-                        replica_by_slot = []
-                    for slot in snapshot["work"]["slots"]:
-                        i = slot.get("slot")
-                        if type(i) is int and 0 <= i < len(groups):
-                            slot["group"] = groups[i]
-                        if type(i) is int and 0 <= i < len(replica_by_slot):
-                            slot["replica"] = replica_by_slot[i]
-                        if type(i) is int and 0 <= i < len(live_slots) and live_slots[i]:
-                            slot["request_id"] = live_slots[i].get("request_id")
-                    slot_by_id = {slot.get("request_id"): slot for slot in snapshot["work"]["slots"]
-                                  if slot.get("request_id")}
-                    with svc.status_lock:
-                        active = list(svc.terminal_requests.values())
-                        snapshot["activity"] = {"last_seq": svc.terminal_event_seq,
-                                                "events": list(svc.terminal_events)[-32:]}
-                        draining = svc.draining
-                        admission_reserved = svc.admission_reserved
-                        admission_rejected = svc.admission_rejected
-                        queue_timeouts = svc.queue_timeouts
-                        client_disconnect_cancels = svc.client_disconnect_cancels
-                        in_flight_tokens = (sum(max(0, int(st.get("generated") or 0))
-                                                for st, _ in svc.live_reqs.values())
-                                            if svc.live_reqs else
-                                            max(0, int(svc.status.get("generated") or 0))
-                                            if svc.status.get("busy") else 0)
-                        output_counter = int(svc.totals.get("output_tokens") or 0) + in_flight_tokens
-                    snapshot["instance"]["id"] = svc.instance_id
-                    snapshot["instance"]["state"] = "draining" if draining else "ready"
-                    if getattr(svc, "launch_attestation", None) is not None:
-                        snapshot["instance"]["launch_attestation"] = svc.launch_attestation
-                    snapshot["rates"]["output_tokens_server_counter"] = output_counter
-                    snapshot["work"]["requests_omitted"] = max(0, len(active) - 50)
-                    snapshot["work"].update(max_queue=svc.max_queue, queue_timeout_s=svc.queue_timeout_s,
-                                            queue_timeouts=queue_timeouts,
-                                            client_disconnect_cancels=client_disconnect_cancels,
-                                            admission_limit=svc.admission_limit(),
-                                            admission_reserved=admission_reserved,
-                                            admission_rejected=admission_rejected,
-                                            oldest_queue_s=max((max(0, time.time() - row["queued_at"])
-                                                                for row in active if row["state"] in ("queued", "waiting")),
-                                                               default=0))
-                    snapshot["work"]["requests"] = [
-                        {**row, "state": slot_by_id[row["id"]]["state"] if row["id"] in slot_by_id else row["state"],
-                         "slot": slot_by_id[row["id"]]["slot"] if row["id"] in slot_by_id else None,
-                         "group": slot_by_id[row["id"]]["group"] if row["id"] in slot_by_id else None,
-                         "replica": slot_by_id[row["id"]]["replica"] if row["id"] in slot_by_id else row.get("replica"),
-                         "generated": slot_by_id[row["id"]].get("generated") if row["id"] in slot_by_id else None,
-                         "prompt_read": slot_by_id[row["id"]].get("prompt_read") if row["id"] in slot_by_id else None}
-                        for row in active[:50]]
-                    snapshot["quality"]["request_correlation"] = "reported"
-                    batch_sample = (getattr(svc.engine, "terminal_batch_sample", None)
-                                    if svc.loaded() and not replica_engines else None)
-                    if replica_engines:
-                        replica_batches = []
-                        for replica, child in enumerate(replica_engines[:16]):
-                            row = {"replica": replica}
-                            sample = (getattr(child, "terminal_batch_sample", None)
-                                      if child.alive() else None)
-                            if sample:
-                                row.update(batch_sample_windows=sample["windows"],
-                                           batch_sample_rows=sample["processed_rows"],
-                                           batch_sample_active_rows=sample["active_rows"],
-                                           batch_sample_span_s=sample["elapsed_ms"] / 1000.0,
-                                           batch_sample_age_s=max(0.0, time.monotonic() -
-                                                                  sample["observed_monotonic"]))
-                            replica_batches.append(row)
-                        snapshot["work"]["replica_batches"] = replica_batches
-                    if batch_sample:
-                        windows = batch_sample["windows"]
-                        snapshot["work"].update(effective_rows_window=batch_sample["processed_rows"] / windows,
-                                                batch_active_rows_window=batch_sample["active_rows"] / windows,
-                                                batch_sample_windows=windows,
-                                                batch_sample_rows=batch_sample["processed_rows"],
-                                                batch_sample_active_rows=batch_sample["active_rows"],
-                                                batch_sample_span_s=batch_sample["elapsed_ms"] / 1000.0,
-                                                batch_sample_age_s=max(0.0, time.monotonic() -
-                                                                       batch_sample["observed_monotonic"]))
-                        snapshot["quality"]["batch_window_rows"] = "measured"
-                        snapshot["quality"]["batch_window_source"] = "engine_bstat"
-                    stage_sample = (getattr(svc.engine, "terminal_stage_sample", None)
-                                    if svc.loaded() and not replica_engines else None)
-                    if replica_engines:
-                        replica_stage_samples = []
-                        for replica, child in enumerate(replica_engines[:16]):
-                            row = {"replica": replica}
-                            sample = (getattr(child, "terminal_stage_sample", None)
-                                      if child.alive() else None)
-                            if sample:
-                                row.update(stage_sample_elapsed_us=sample["elapsed_us"],
-                                           stage_in_flight_us=sample["in_flight_us"],
-                                           stage_sample_age_s=max(0.0, time.monotonic() -
-                                                                  sample["observed_monotonic"]))
-                            replica_stage_samples.append(row)
-                        snapshot["work"]["replica_stage_samples"] = replica_stage_samples
-                    if stage_sample:
-                        snapshot["work"].update(stage_sample_elapsed_us=stage_sample["elapsed_us"],
-                                                stage_in_flight_us=stage_sample["in_flight_us"],
-                                                stage_sample_age_s=max(0.0, time.monotonic() -
-                                                                       stage_sample["observed_monotonic"]))
-                        snapshot["quality"]["stage_in_flight_source"] = "engine_pstat_host_span"
-                    indices = list(getattr(svc, "gpu_indices", []) or [])
-                    visibility = list(getattr(svc, "terminal_visibility_order", []) or [])
-                    reported = (list(getattr(svc.engine, "terminal_stages", []) or [])
-                                if svc.loaded() and not replica_engines else [])
-                    stages = [{**stage, "device_index":
-                               visibility[stage["engine_ordinal"]]
-                               if stage["engine_ordinal"] < len(visibility) else None}
-                              for stage in reported]
-                    snapshot["topology"]["selected_devices"] = indices if replica_engines else visibility or indices
-                    replica_devices = getattr(svc, "replica_gpu_groups", []) if replica_engines else []
-                    snapshot["topology"]["replica_devices"] = [
-                        {"replica": i, "devices": list(devices)}
-                        for i, devices in enumerate(replica_devices[:16])]
-                    replica_stages = []
-                    for replica, child in enumerate((replica_engines or [])[:16]):
-                        child_reported = (list(getattr(child, "terminal_stages", []) or [])
-                                          if child.alive() else [])
-                        spawn = getattr(child, "spawn", None)
-                        child_env = spawn[4] if isinstance(spawn, tuple) and len(spawn) > 4 else None
-                        child_visibility = visible_device_order(child_env, getattr(svc, "backend", None))
-                        configured_cards = (set(replica_devices[replica])
-                                            if replica < len(replica_devices) else set())
-                        child_stages = []
-                        for stage in child_reported:
-                            ordinal = stage["engine_ordinal"]
-                            card = (child_visibility[ordinal]
-                                    if type(ordinal) is int and 0 <= ordinal < len(child_visibility) else None)
-                            child_stages.append({**stage, "device_index": card if card in configured_cards else None})
-                        replica_stages.append({"replica": replica, "stages": child_stages})
-                    snapshot["topology"]["replica_stages"] = replica_stages
-                    snapshot["topology"]["mode"] = ("layer split (engine reported)" if stages else
-                                                     getattr(svc, "terminal_topology_mode", None))
-                    snapshot["topology"]["configured_split"] = getattr(svc, "terminal_configured_split", None)
-                    snapshot["topology"]["stages"] = stages
-                    snapshot["topology"]["resolved"] = bool(stages) and all(
-                        stage["device_index"] is not None for stage in stages)
-                    snapshot["topology"]["source"] = "engine_start_log" if stages else None
-                    snapshot["quality"]["placement"] = ("reported" if snapshot["topology"]["resolved"] else
-                                                         "partial" if stages else "unavailable")
-                    present = {d.get("index") for d in snapshot["devices"]}
-                    for index in indices:
-                        if index not in present:
-                            snapshot["devices"].append({"index": index, "name": None, "mem_used": None,
-                                                        "mem_total": None, "util": None, "temp": None, "power": None})
-                    self._json(200, snapshot)
+                    self._json(501, {"error": {"message": "/v1/telemetry is disabled in my-strata; use /metrics and /v1/status"}})
                 return
             if path == "/api/requests" and svc.api_monitor:
                 if self._authorized():
@@ -9534,111 +9471,6 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
     return engine
 
 
-def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: list[str], lazy: bool,
-                   *, offline: bool = False):
-    """Opt-in data-parallel replicas (serve/replicas.py): one StrataEngine per card group, each with its own cards, log
-    and CPU cores, started together; the ReplicaEngine in front spreads the requests."""
-    from serve import replicas as rp
-    n = len(groups)
-    cpus = rp.cpu_sets(n, cfg.get("replica_cpus") is not False)
-    print(f"[strata] {n} replicas on the cards {' | '.join(','.join(map(str, g)) for g in groups)}"
-          f"{' (own CPU cores each)' if cpus else ''}: requests go to the least busy one, a conversation back to its own",
-          flush=True)
-    engines: list = [None] * n
-    errors: list = []
-    arena, arena_note = rp.shared_arena_plan(cfg, n)         # opt-in: one copy of the experts in RAM for all replicas
-    if arena_note:
-        print(f"[strata] {arena_note}", flush=True)
-
-    def one(i: int):
-        rc = rp.replica_cfg(cfg, i, groups[i])
-        if arena:
-            rc["args"] = list(rc["args"]) + ["--shared-expert-arena", arena]
-        try:
-            engines[i] = StrataEngine(exe, engine_args(rc, exe) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
-                                      env=child_env(rc, offline=offline), lazy=lazy, cpus=cpus[i] if cpus else None,
-                                      retry_args=mtp_retry_args(rc, exe, effort_end), retry_vram_args=nodraft_retry_args(rc, exe, effort_end),
-                                      inkling=inkling_kind.is_inkling(rc))
-        except BaseException as e:        # noqa: BLE001
-            errors.append((i, e))
-    rc0 = rp.replica_cfg(cfg, 0, groups[0])
-    warn_budget_over_ram(engine_args(rc0, announce=False) if "args" in rc0 else [])
-    if os.environ.get("STRATA_REPLICA_START", "") == "serial":
-        for i in range(n):
-            one(i)
-    else:
-        ts = [threading.Thread(target=one, args=(i,)) for i in range(n)]
-        for t in ts:
-            t.start()
-        for t in ts:
-            t.join()
-    if errors and arena and len(errors) < n:
-        # a replica that died while it was reading the experts into the shared arena (or any other one that failed) while
-        # another one is up: the living engine took the read over (the state word in the arena), so start the failed ones
-        # once more on the same arena instead of giving up the sharing
-        failed = sorted(i for i, _ in errors)
-        errors.clear()
-        print(f"[strata] replica(s) {', '.join(map(str, failed))} did not start; starting again on the shared expert arena",
-              flush=True)
-        for i in failed:
-            one(i)
-    if errors:
-        for e in engines:
-            if e is not None:
-                try:
-                    e.close()
-                except Exception:        # noqa: BLE001
-                    pass
-        rp.remove_arena(arena)
-        i, e = errors[0]
-        if arena:       # a shared arena that could not be made (no room in /dev/shm, a file of another pack): as before
-            print(f"[strata] replica {i} did not start with the shared expert arena ({e}); starting every replica with "
-                  "its own copy of the experts instead", flush=True)
-            return start_replicas({**cfg, "replica_shared_arena": False}, groups, exe, effort_end, lazy, offline=offline)
-        raise SystemExit(f"[strata] replica {i} did not start: {e}")
-    load = int(cfg.get("replica_load_tokens") or rp.LOAD_TOKENS)
-    eng = rp.ReplicaEngine(engines, load_tokens=load)
-    if arena:
-        eng.__dict__["arena_file"] = arena
-        import atexit
-        atexit.register(rp.remove_arena, arena)             # (a killed server leaves the file: the next start sweeps it)
-    return eng
-
-
-def start_split(cfg: dict, spec: dict, exe: str, effort_end: list[str], lazy: bool, *, offline: bool = False):
-    """Opt-in split serving (serve/split.py): a prefill engine and a decode engine, one card each, the same model and the
-    same session settings.  Started one after the other, so a shared expert arena is filled once; the SplitEngine in
-    front hands a long prompt from the first to the second."""
-    from serve import split as sp
-    sp.check_cfg(cfg, spec)
-    arena, arena_note = sp.arena_path(cfg, spec)
-    work = sp.session_dir(spec)
-    print(f"[strata] split serving: the prompt is read on card {spec['prefill_gpu']}, the answer is made on card "
-          f"{spec['decode_gpu']} (prompts with {spec['min_prompt_tokens']}+ new tokens are handed over); {arena_note}",
-          flush=True)
-    engines = {}
-    try:
-        for role in ("prefill", "decode"):
-            rc = sp.role_cfg(cfg, spec, role)
-            if arena:
-                rc["args"] = list(rc["args"]) + ["--shared-expert-arena", arena]
-            if role == "prefill":
-                warn_budget_over_ram(engine_args(rc, announce=False) if "args" in rc else [])
-            engines[role] = StrataEngine(exe, engine_args(rc, exe) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
-                                         env=child_env(rc, offline=offline), lazy=lazy, retry_args=mtp_retry_args(rc, exe, effort_end),
-                                         retry_vram_args=nodraft_retry_args(rc, exe, effort_end), inkling=inkling_kind.is_inkling(rc))
-    except BaseException:
-        for e in engines.values():
-            try:
-                e.close()
-            except Exception:        # noqa: BLE001
-                pass
-        shutil.rmtree(work, ignore_errors=True)
-        raise
-    return sp.SplitEngine(engines["prefill"], engines["decode"], min_tokens=spec["min_prompt_tokens"], work_dir=work,
-                          arena_file=arena)
-
-
 def arch_from_tokenizer(arch, pre):
     return arch or ("hy4-flash" if pre == "hy_v4" else None)
 
@@ -10170,18 +10002,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                 vision = None
         print("model unloaded; the first request loads it ..." if lazy else
               "loading the model (the first start takes a minute or two) ...", flush=True)
-        from serve import replicas as rp
-        try:
-            groups = rp.gpu_groups(cfg)
-        except rp.ReplicaConfigError as e:
-            raise SystemExit(f"[strata] config {e}")
-        if cfg.get("arch") == "hy4-flash" and groups:
-            devices = [card for group in groups for card in group]
-            if any(len(group) != 1 for group in groups) or len(set(devices)) != len(devices):
-                ap.error("each hy4-flash replica needs one distinct GPU")
-        if not groups:  # start_replicas checks the per-engine budget on its own card group
-            warn_budget_over_ram(engine_args(cfg, announce=False) if "args" in cfg else [])
-        note = None if groups else card_note(cfg, env)
+        warn_budget_over_ram(engine_args(cfg, announce=False) if "args" in cfg else [])
+        note = card_note(cfg, env)
         if note:
             print(note, flush=True)
         arch_line = engine_arch_note(cfg)
@@ -10190,21 +10012,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         igpu_line = igpu_split_warning(cfg)
         if igpu_line:
             print(igpu_line, flush=True)
-        if not groups and layer_split_of(cfg):
-            try:
-                split = layer_split_value(cfg)          # #644: before the (minutes-long) start
-            except ValueError as e:
-                raise SystemExit(f"[strata] config {e}")
-            print(f"[strata] layer split across GPUs {gpu_list(cfg)} ({split})", flush=True)
-        elif not groups and len(gpu_list(cfg)) > 1:
-            print(f"[strata] GPUs {gpu_list(cfg)}: the later card(s) serve as the peer expert tier (--peer-device)",
-                  flush=True)
-        # a relative "exe" is the config's cwd's: Windows' CreateProcess resolves "engine/strata.exe" against nothing
-        # it is told about (WinError 2), so it is made absolute here
-        if engine_component.is_reference(cfg["exe"]):      # "component:strata-engine": the engine package for this PC
-            exe = _component_exe(cfg["exe"], cfg)
-        else:
-            exe = cfg["exe"] if os.path.isabs(cfg["exe"]) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", cfg["exe"]))
+        exe = cfg["exe"] if os.path.isabs(cfg["exe"]) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", cfg["exe"]))
         if qwen4_kind.is_qwen4(cfg):                    # a Qwen4 .strata build while the strata-q4-lite engine has no server mode: one plain sentence, not the engine's exit 2
             blocked = qwen4_kind.serve_blocked(cfg, exe)
             if blocked:
@@ -10219,24 +10027,11 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             loop_think = loop_think_id_args(cfg, exe, tok)
         except ValueError as e:
             raise SystemExit(f"[strata] config {e}")
-        from serve import split as split_mod
-        try:
-            split = split_mod.split_spec(cfg)
-            if split:
-                split_mod.check_cfg(cfg, split)
-        except split_mod.SplitConfigError as e:
-            raise SystemExit(f"[strata] config {e}")
-        extra_args = [*(effort_end or []), *loop_think]
-        if groups:
-            engine = start_replicas(cfg, groups, exe, extra_args, lazy, offline=a.offline)
-        elif split:
-            engine = start_split(cfg, split, exe, extra_args, lazy, offline=a.offline)
-        else:
-            engine = start_engine_or_fallback(cfg, exe, effort_end, env, lazy, tok, offline=a.offline, batch_telemetry=a.batch_telemetry)
+        engine = start_engine_or_fallback(cfg, exe, effort_end, env, lazy, tok, offline=a.offline, batch_telemetry=a.batch_telemetry)
         engine.silence_s = silence                      # an attribute of its own: restart() keeps it
         warn_tight_ram(engine.info.get("arena_mib"))
         note = desktop_vram_note(cfg.get("backend"), engine.info.get("vram_free_mib"), engine.spawn[1],
-                                 linux_desktop()) if not groups and not split else None
+                                 linux_desktop())
         if note:                                        # #560 #516: before --open starts a browser on that card
             print(note, flush=True)
     else:
@@ -10279,7 +10074,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                     except ValueError:
                         pass
         per_replica = requested if isinstance(requested, int) and not isinstance(requested, bool) and requested > 0 else 1
-        svc.requested_slots = per_replica * len(groups) if groups else per_replica
+        svc.requested_slots = per_replica
     svc.answer_room = cfg.get("answer_room") is not False
     if svc.inkling:                                     # #7043: a cap on the pictures the CPU picture reader gets (the reader the run config names, else CUDA and cpu), its own setting, 0 = off
         svc.inkling_cfg = cfg
@@ -10462,15 +10257,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                          f"not {recovery!r}")
     svc.reasoning_loop_recovery = recovery
     svc.gpu_index = monitored_gpu(gpu_list(cfg), env if a.engine == "strata" else None, cfg.get("backend"))   # the card the engine runs on (#51, #4640)
-    svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
-    if a.engine == "strata" and groups:                 # replicas: every card of every group
-        svc.gpu_indices = [c for g in groups for c in g]
-        svc.gpu_index = svc.gpu_indices[0]
-        svc.replica_gpu_groups = groups
-    if a.engine == "strata" and split:                  # split serving: the two cards (the prefill card first)
-        svc.gpu_indices = [split["prefill_gpu"], split["decode_gpu"]]
-        svc.gpu_index = split["decode_gpu"]
-    if a.engine == "strata" and not groups and not split:    # helper / peer cards too, so the Monitor samples them
+    svc.gpu_indices = gpu_list(cfg)
+    if a.engine == "strata":
         roles = {}
         base = list(svc.gpu_indices or [svc.gpu_index])
         for card, role in helper_gpus(cfg, env):
@@ -10482,12 +10270,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             print("[strata] Monitor: watching " + ", ".join(
                 f"GPU {c} ({roles.get(c, 'main')})" for c in base) + " (as nvidia-smi numbers them)", flush=True)
     svc.terminal_visibility_order = visible_device_order(env, cfg.get("backend")) if a.engine == "strata" else []
-    svc.terminal_topology_mode = ("replicas (configured)" if a.engine == "strata" and groups
-                                  else "split serve (configured)" if a.engine == "strata" and split
-                                  else "layer split (configured)" if a.engine == "strata" and layer_split_of(cfg)
-                                  else "single GPU or CPU" if a.engine == "strata" else "mock")
-    svc.terminal_configured_split = (layer_split_value(cfg) if a.engine == "strata" and layer_split_of(cfg)
-                                     else None)
+    svc.terminal_topology_mode = "single GPU" if a.engine == "strata" else "mock"
+    svc.terminal_configured_split = None
     svc.backend = cfg.get("backend")                    # "hip": the AMD cards' readings come from sysfs (#301)
     if a.config:
         svc.config_path = a.config                      # #564: the web page's Settings view
@@ -10594,11 +10378,15 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                     if getattr(engine, "proc", None):
                         engine.proc.kill()
                         try:
-                            from serve import cache_drop
-                            cache_drop.drop_after_exit(engine)       # opt-in (STRATA_DROP_CACHE_ON_EXIT=1), default unchanged
-                        except Exception as e:  # noqa: BLE001 - never block the exit
-                            print(f"[strata] could not release the model files' cache: {e}", flush=True)
+                            engine.proc.wait(timeout=5)
+                        except Exception:
+                            pass
         finally:
+            try:
+                from serve import cache_drop
+                cache_drop.drop_after_exit(engine)       # opt-in (STRATA_DROP_CACHE_ON_EXIT=1), default unchanged
+            except Exception as e:  # noqa: BLE001 - never block the exit
+                print(f"[strata] could not release the model files' cache: {e}", flush=True)
             if ready_path is not None:
                 ready_file.remove_if_owned(ready_path, svc.instance_id)
             finished.set()

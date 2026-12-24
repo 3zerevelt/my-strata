@@ -1748,6 +1748,8 @@ def coerce_value(value: str, declared, notes: list | None = None):
         if notes is not None:
             notes.append("a damaged JSON " + ("array" if isinstance(v, list) else "object") + " argument was read as written")
         return v
+    if isinstance(v, float) and not math.isfinite(v):
+        return value                    # #11144/#11177: json.loads reads NaN, Infinity and 1e999, which are not valid JSON
     if isinstance(v, str) and (_declares(declared, "array") or _declares(declared, "object")) and v.lstrip().startswith(("[", "{")):
         try:
             return json.loads(v)
@@ -1926,6 +1928,7 @@ class OutputParser:
         self.rbare = False           # #5804: the call held in the reasoning ("rcall") opened with <function= alone
         self.batch = False           # the call being finished is followed by another in the same wrapper
         self._final = False          # #4701: the turn has ended: a call held for what might follow it is decided now
+        self._special_think_tail: int | None = None   # 0.2.38: distance from end of self.buf for a dedicated special </think> token (Qwen4 248069)
         self._held = ""              # #5276/#5409: the end of a misspelt opener or a prefixed name still arriving (see _prefixed)
         self._reset_scan()
 
@@ -2184,6 +2187,13 @@ class OutputParser:
         head = self.line + self.buf[:i]
         before = self.buf[i - 1] if i else self.line[-1:]
         after = self.buf[i + len(THINK_END):]
+        if self.schemas and after:
+            # #10195: a call glued to the tag after the last code span of the reasoning (`...code;` + tag + `<tool_call>`)
+            # is the real end of the thinking, not a quote of the tag. Hold partial opener until resolved.
+            if after.startswith(CALL_START):
+                return False
+            if len(after) < len(CALL_START) and CALL_START.startswith(after):
+                return None
         if before == "`" and len(head) - len(head.rstrip("`")) >= 3:
             # EMPTY-0229: three backticks or more right before the tag are a code fence the model closed (a draft block in the thinking, then
             # `</think>` glued to its fence, then the answer: GSQ-RCO-IQ3_XXS writes "```</think>```python ..." in about a quarter of the turns), not
@@ -2202,7 +2212,10 @@ class OutputParser:
             if (line_now.rstrip().endswith("`") or not line_now.strip()) and (ticks_now + line_now.count("`")) % 2 == 1:
                 if not after.strip():
                     return None
-                return after.lstrip().startswith("`")
+                after_s = after.lstrip()
+                if not self._final and after_s in ("`", "``"):
+                    return None                              # 0.2.38: wait for a 3rd char so a ``` code fence opener is never taken for a closing single backtick
+                return after_s.startswith("`") and not after_s.startswith("```")
             return False
         # #5605: a quote that CLOSES a sentence ("... said "Reply with the number only."" + tag + answer) is not the opening of a quotation the tag
         # is in: a quote right after a non-space character (a full stop, a letter) closes one.  A quote after a space, a bracket, an `=` or at the
@@ -2210,9 +2223,22 @@ class OutputParser:
         # (Two lanes fixed #5605; the merge keeps both rules: the pair rule of the app lane, then the closing-quote rule of FIX-ENG.)
         if not after:
             return None
-        if after[0] == before:                       # "</think>" / `</think>`: the tag inside a pair of quotes
+        after_s = after.lstrip(" \t")
+        if not self._final and after_s in ("`", "``"):
+            return None                                      # 0.2.38: hold 1-2 backticks so a ``` code fence arriving char-by-char matches full-chunk delivery
+        if after_s.startswith("```"):
+            return False                                     # 0.2.38: a fenced code block right after </think> is the answer, never a closing inline/string quote
+        run = len(head) - len(head.rstrip(before))
+        prev = head[-run - 1:-run] if len(head) > run else ""
+        if after[0] == before:                               # "</think>" / `</think>`: the tag inside a pair of quotes
             return True
-        prev = head[-2:-1]
+        if before == "`" and run == 2:
+            snap = self._snap()
+            self._track(self.buf[:i])
+            ticks_now, line_now, fence_now = self.ticks, self.line, self.fence
+            self._restore(snap)
+            if not fence_now and (ticks_now + line_now.count("`")) % 2 == 0 and line_now.count("`") > run:
+                return False                                 # 0.2.38: double-backtick inline code (`` `foo` ``</think>Answer) closes cleanly
         if prev and not prev.isspace() and prev not in "([{<=:,;":
             return False
         return after[0] not in "\r\n"
@@ -2623,6 +2649,18 @@ class OutputParser:
             self._held = self._prefixed(len(delta))
         return self._feed()
 
+    def feed_token(self, piece: str, *, is_special: bool = False) -> list[Event]:
+        """Feed one decoded token; when `is_special=True` on a dedicated `</think>` token (e.g. Qwen4 248069),
+        close reasoning directly without running the text-quoting heuristic on that token."""
+        if not is_special or THINK_END not in piece:
+            return self.feed(piece)
+        prev = self._special_think_tail
+        self._special_think_tail = len(piece) - piece.index(THINK_END)
+        try:
+            return self.feed(piece)
+        finally:
+            self._special_think_tail = prev
+
     def _feed(self) -> list[Event]:
         out: list[Event] = []
         while True:
@@ -2721,7 +2759,8 @@ class OutputParser:
                         out.append(Event("reasoning", self._track(self.buf[:len(self.buf) - keep])))
                         self.buf = self.buf[len(self.buf) - keep:]
                     return out
-                quoted = self._quoted_think_end(i)
+                is_special_end = self._special_think_tail is not None and (len(self.buf) - i) == self._special_think_tail
+                quoted = False if is_special_end else self._quoted_think_end(i)
                 if quoted is None:                   # held like a partial tag until the character after it is here
                     if i:
                         out.append(Event("reasoning", self._track(self.buf[:i])))

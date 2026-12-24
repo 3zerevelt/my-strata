@@ -1169,17 +1169,28 @@ __global__ void copy_indexed_kernel(float* __restrict__ dst, const float* __rest
 
 __global__ void fetch_blobs_kernel(const unsigned long long* __restrict__ src, const int32_t* __restrict__ n,
                                    uint4* __restrict__ dst, long long per, const unsigned long long* __restrict__ dst2) {
-    const long long total = (long long) *n * per;
+    const int nb = *n;
+    if (nb <= 0) return;
+    const long long total = (long long) nb * per;
     long long kd = -1;
     uint4* d = nullptr;
+    bool swap_back = false;
     for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < total;
          i += (long long) gridDim.x * blockDim.x) {
         const long long k = i / per, off = i - k * per;
         if (k != kd) {   // the blob's target, read once per blob a thread visits
             kd = k;
-            d = dst2 != nullptr && dst2[k] != 0 ? (uint4*) dst2[k] : dst + k * per;
+            const unsigned long long raw = dst2 != nullptr ? dst2[k] : 0ULL;
+            swap_back = (raw & 1ULL) != 0ULL;
+            const unsigned long long addr = raw & ~1ULL;
+            d = addr != 0ULL ? (uint4*) addr : dst + k * per;
         }
-        d[off] = ((const uint4*) src[k])[off];
+        const uint4 in_v = ((const uint4*) src[k])[off];
+        if (swap_back) {
+            const uint4 out_v = d[off];
+            ((uint4*) src[k])[off] = out_v;
+        }
+        d[off] = in_v;
     }
 }
 
@@ -1190,7 +1201,10 @@ __global__ void res_patch_kernel(int32_t* __restrict__ table, const volatile int
 __global__ void rebase_ptrs_kernel(unsigned long long* ptr, const int32_t* n, unsigned long long base, long long bytes,
                                    const unsigned long long* dst2) {
     const int k = threadIdx.x;
-    if (k < *n) ptr[k] = dst2 != nullptr && dst2[k] != 0 ? dst2[k] : base + (unsigned long long) k * (unsigned long long) bytes;
+    if (k < *n) {
+        const unsigned long long addr = dst2 != nullptr ? (dst2[k] & ~1ULL) : 0ULL;
+        ptr[k] = addr != 0ULL ? addr : base + (unsigned long long) k * (unsigned long long) bytes;
+    }
 }
 
 __global__ void add_streams_broadcast_kernel(const float* __restrict__ h, const float* __restrict__ e,
@@ -1283,7 +1297,12 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
                  const unsigned long long* dst2) {
     if (cap <= 0) return;
     if (blob_bytes % 16 != 0) { std::fprintf(stderr, "fetch_blobs: blob size must be a multiple of 16\n"); std::exit(1); }
-    fetch_blobs_kernel<<<48 * 8, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16), dst2);
+    static const int grid_blocks = [] {
+        const char* v = std::getenv("STRATA_FETCH_BLOCKS");
+        const int b = v && *v ? std::atoi(v) : 0;
+        return b > 0 ? b : (48 * 8);
+    }();
+    fetch_blobs_kernel<<<grid_blocks, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16), dst2);
     check("fetch_blobs");
 }
 void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream) {
@@ -1599,6 +1618,30 @@ void or_u32_rows(uint32_t* dst, const uint32_t* src, int n, void* stream) {
     check("or_u32_rows");
 }
 
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+namespace {
+// 0 unknown, 1 default-on wave32 (gfx12: #3264; gfx1101: RX 7800 XT),
+// 2 other wave32 (opt-in via STRATA_MULTI_BLOCK_ARGMAX=1), 3 wave64 / unavailable
+int hip_head_ops_arch() {
+    static int arch[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 3;
+    if (arch[dev] == 0) {
+        cudaDeviceProp p{};
+        if (cudaGetDeviceProperties(&p, dev) != cudaSuccess || p.warpSize != 32) {
+            arch[dev] = 3;
+        } else if (strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) ||
+                   strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1101")) {
+            arch[dev] = 1;
+        } else {
+            arch[dev] = 2;
+        }
+    }
+    return arch[dev];
+}
+}  // namespace
+#endif
+
 bool multi_block_head_ops() {
 #if defined(STRATA_HIP_GFX906)
     return false;
@@ -1609,14 +1652,9 @@ bool multi_block_head_ops() {
     }();
     if (env == 0) return false;
 #if defined(__HIPCC__)
-    static int arch[64] = {};   // 0 unknown, 1 gfx12 (RDNA4: the only HIP target #3264 was run on), 2 other
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-    if (arch[dev] == 0) {
-        cudaDeviceProp p{};
-        arch[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess && strata::kernels::gfx_arch_is_gfx12(p.gcnArchName)) ? 1 : 2;
-    }
-    return arch[dev] == 1;
+    const int a = hip_head_ops_arch();
+    if (env == 1) return a == 1 || a == 2;   // opt-in on any wave32 HIP device
+    return a == 1;
 #else
     return true;
 #endif
@@ -1633,14 +1671,7 @@ bool argmax_rows_wanted() {
     }();
     if (env >= 0) return env != 0 && multi_block_head_ops();
 #if defined(__HIPCC__)
-    static int arch[64] = {};   // 0 unknown, 1 gfx12 (RDNA4), 2 other
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-    if (arch[dev] == 0) {
-        cudaDeviceProp p{};
-        arch[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess && strata::kernels::gfx_arch_is_gfx12(p.gcnArchName)) ? 1 : 2;
-    }
-    return arch[dev] == 1 && multi_block_head_ops();
+    return multi_block_head_ops();
 #else
     // sm_80 to sm_89, and sm_7x with STRATA_ARGMAX_ROWS_SM70=1: sample_tokens' greedy pick there is the one-block kernel (sm_90+ has the cluster kernel)
     static const bool want = [] {
@@ -2436,8 +2467,9 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
     }
 }
 
-#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
-// ---- qwen4-opt (alesha-pro/Strata 0d42d69f1a): the 256 x 8 router fused with the all-resident expert plan.  q4_lite only; CUDA only (the match-any kernels need sm_70+).
+#if defined(STRATA_Q4_OPT)
+// ---- qwen4-opt (alesha-pro/Strata 0d42d69f1a): the 256 x 8 router fused with the all-resident expert plan.
+// Enabled on wave32 HIP (gfx1101) via hip_compat::match_any_sync / any_sync (#8346).
 __device__ __forceinline__ int32_t topk_256x8_warp(const float* STRATA_PDL_RESTRICT logits,
                                                     int32_t* STRATA_PDL_RESTRICT ids,
                                                     float* STRATA_PDL_RESTRICT weights) {
@@ -2720,6 +2752,149 @@ __global__ void __launch_bounds__(256) route_and_plan_256x8_m8_kernel(
     }
 }
 
+// Fused top-8 router (256 experts) + partial-VRAM device hits plan + conditional doorbell publish (n_tok in 1..8).
+// Uses two 32-bit LDS bitmasks per expert for O(1) deterministic first-occurrence grouping with strictly ascending
+// entry order (memcmp-exact to resident_hits_plan) and rings m_seq with a direct posted store (zero PCIe RMW) from
+// Warp 7 in parallel with Warps 0..1 building the VRAM hit plan.
+__global__ void __launch_bounds__(256) route_and_hits_plan_publish_256x8_kernel(
+    const float* logits_, int32_t* ids_, float* weights_, int n_tok,
+    const int32_t* res_, const uint8_t* cache_base,
+    const unsigned long long* slot_off, long long blob,
+    int32_t* pl_, long long capx,
+    const float* x_, int n_embd,
+    float* m_x_, int32_t* m_ids_, uint32_t* m_seq_, uint32_t ring_val, int fence_after) {
+    pdl_wait();
+    pdl_trigger();
+    const float* STRATA_PDL_RESTRICT logits = logits_;
+    int32_t* STRATA_PDL_RESTRICT ids = ids_;
+    float* STRATA_PDL_RESTRICT weights = weights_;
+    const int32_t* STRATA_PDL_RESTRICT res = res_;
+    int32_t* STRATA_PDL_RESTRICT pl = pl_;
+    const float* __restrict__ x = x_;
+
+    __shared__ int32_t s_ids[64];
+    __shared__ uint32_t s_mask_lo[256];
+    __shared__ uint32_t s_mask_hi[256];
+    __shared__ int32_t s_grp_start[64];
+    __shared__ int32_t s_w0_tot;
+
+    const int lane = threadIdx.x;   // 0..31
+    const int tk = threadIdx.y;     // 0..7
+    const int tid = tk * 32 + lane; // 0..255
+
+    s_mask_lo[tid] = 0u;
+    s_mask_hi[tid] = 0u;
+
+    if (tk < n_tok) {
+        const int32_t sel_eid = topk_256x8_warp(logits + (size_t) tk * 256, ids + (size_t) tk * 8, weights + (size_t) tk * 8);
+        if (lane < 8) s_ids[tk * 8 + lane] = sel_eid;
+    }
+    __syncthreads();
+
+    const int n = n_tok * 8;
+    int any_miss = 0;
+    int32_t eid = -1;
+    int32_t slot = -1;
+    bool hit = false;
+    if (tid < n) {
+        eid = s_ids[tid];
+        if (m_ids_ != nullptr) m_ids_[tid] = eid;
+        slot = (eid >= 0 && eid < 256) ? res[eid] : -1;
+        if (slot >= 0) {
+            hit = true;
+            if (tid < 32) atomicOr(&s_mask_lo[eid], 1u << tid);
+            else atomicOr(&s_mask_hi[eid], 1u << (tid - 32));
+        } else {
+            any_miss = 1;
+        }
+    }
+    const int has_miss = __syncthreads_or(any_miss);
+
+    if (has_miss && x != nullptr && m_x_ != nullptr) {
+        const int n_elems = n_tok * n_embd;
+        if ((n_elems & 3) == 0 && ((((uintptr_t) x) | ((uintptr_t) m_x_)) & 15) == 0) {
+            const float4* __restrict__ x4 = (const float4*) x;
+            float4* __restrict__ mx4 = (float4*) m_x_;
+            const int n4 = n_elems >> 2;
+            for (int i = tid; i < n4; i += 256) mx4[i] = x4[i];
+        } else {
+            for (int i = tid; i < n_elems; i += 256) m_x_[i] = x[i];
+        }
+        __threadfence_system();
+    } else if (tid < n && m_ids_ != nullptr) {
+        __threadfence_system();
+    }
+    __syncthreads();
+    if (tid == 255 && m_seq_ != nullptr) {
+        __threadfence_system();
+        *(volatile uint32_t*) m_seq_ = ring_val;
+        if (fence_after) __threadfence_system();
+    }
+
+    int first_j = 0;
+    int rank_in_group = 0;
+    bool is_first = false;
+    int my_pack = 0;
+    int pref = 0;
+    if (tid < 64) {
+        if (hit) {
+            const uint32_t lo = s_mask_lo[eid];
+            const uint32_t hi = s_mask_hi[eid];
+            first_j = (lo != 0u) ? (__ffs((int) lo) - 1) : (32 + __ffs((int) hi) - 1);
+            is_first = (first_j == tid);
+            const int count_same = __popc(lo) + __popc(hi);
+            rank_in_group = (tid < 32)
+                ? __popc(lo & ((1u << tid) - 1u))
+                : (__popc(lo) + __popc(hi & ((1u << (tid - 32)) - 1u)));
+            my_pack = is_first ? ((count_same << 16) | 1) : 0;
+        }
+        pref = my_pack;
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            const int up = __shfl_up_sync(0xffffffffu, pref, d);
+            if (lane >= d) pref += up;
+        }
+        if (tid == 31) s_w0_tot = pref;
+    }
+    __syncthreads();
+
+    int32_t* counts = pl;
+    int32_t* start = pl + 4;
+    int32_t* dst = start + capx + 1;
+    int32_t* tok = dst + capx;
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
+    int32_t* start2 = pl + ptr_off + 4 * capx;
+
+    if (tid < 64) {
+        if (tk == 1) pref += s_w0_tot;
+        const int excl = pref - my_pack;
+        if (is_first) {
+            const int grp_idx = excl & 0xffff;
+            const int ent_start = excl >> 16;
+            s_grp_start[tid] = ent_start;
+            ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+            start[grp_idx] = ent_start;
+        }
+        if (tid == 63) {
+            const int n_grp = pref & 0xffff;
+            const int n_ent = pref >> 16;
+            start[n_grp] = n_ent;
+            start2[0] = n_ent;
+            counts[0] = n_grp;
+            counts[1] = n_ent;
+            counts[2] = 0;
+        }
+    }
+    __syncthreads();
+
+    if (hit) {
+        const int out_idx = s_grp_start[first_j] + rank_in_group;
+        dst[out_idx] = tid;
+        tok[out_idx] = tid >> 3;
+    }
+}
+
 #if STRATA_VERIFY_MAX_T >= 16
 // Wide-64 fused router top-8 (256 experts) + exact 64-bin O(n) descending-count LPT all-resident plan
 // (n_tok in 9..64). Launched with dim3(32, 16) so threadIdx.x is always lane (0..31) matching topk_256x8_warp.
@@ -2950,7 +3125,7 @@ __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* _
                                                                 uint32_t*, uint32_t,
                                                                 volatile uint32_t*) {}
 #endif
-#endif   // STRATA_Q4_OPT && !__HIPCC__
+#endif   // STRATA_Q4_OPT
 
 template <int NT>
 __global__ void __launch_bounds__(NT) resident_hits_plan_kernel(const int32_t* __restrict__ ids, int n, int k,
@@ -3213,8 +3388,8 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
                                                                   blob, plan, capx, skip, ring, plan_err);
         }
     } else {
-#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
-        if (n_entries <= 32 && route_and_plan_256x8_supported()) {   // qwen4-opt: one warp, no shared memory, no barriers (sm_70+, q4_lite)
+#if defined(STRATA_Q4_OPT)
+        if (n_entries <= 32 && route_and_plan_256x8_supported()) {   // qwen4-opt: one warp, no shared memory, no barriers (wave32 HIP, q4_lite)
             resident_plan_warp_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(
                 ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx, skip, ring, plan_err);
         } else
@@ -3579,12 +3754,64 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
     }
     check("route_and_plan_256x8");
 }
-#elif defined(STRATA_Q4_OPT)   // HIP: the fused kernels are CUDA-only
+void route_and_hits_plan_publish_256x8(const float* logits, int32_t* ids, float* weights, int n_tok,
+                                       const int32_t* res_layer, const uint8_t* cache_base,
+                                       const unsigned long long* slot_off, long long blob, int32_t* plan,
+                                       long long capx, const float* x, int n_embd,
+                                       float* m_x, int32_t* m_ids, uint32_t* m_seq, uint32_t ring_val,
+                                       void* stream) {
+    static const int fence_after = [] {
+        const char* e = std::getenv("STRATA_PEER_AUTONOMOUS");
+        return (e != nullptr && std::atoi(e) != 0) ? 1 : 0;
+    }();
+    launch_router_plan(route_and_hits_plan_publish_256x8_kernel, dim3(1), dim3(32, 8), (cudaStream_t) stream,
+                       logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx,
+                       x, n_embd, m_x, m_ids, m_seq, ring_val, fence_after);
+    check("route_and_hits_plan_publish_256x8");
+}
+#elif defined(STRATA_Q4_OPT)   // HIP: fused MTP pick is CUDA-only; fused 256x8 router/plan runs on wave32 HIP (#8346)
 void mtp_greedy_select_prob(const float*, int, const int32_t*, const float*, int64_t, const int32_t*,
                             float*, int32_t*, float*, int32_t*, int32_t*, int, float*, void*, void*) {}
-bool route_and_plan_256x8_supported() { return false; }
-void route_and_plan_256x8(const float*, int32_t*, float*, int, const int32_t*, const uint8_t*, const unsigned long long*, long long,
-                          int32_t*, long long, void*, uint32_t*) {}
+bool route_and_plan_256x8_supported() {
+    if (!strata::core::q4_opt_enabled()) return false;
+    int dev = 0, warp = 0;
+    if (hipGetDevice(&dev) != hipSuccess) return false;
+    if (hipDeviceGetAttribute(&warp, hipDeviceAttributeWarpSize, dev) != hipSuccess) return false;
+    return warp == 32;
+}
+void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int n_tok,
+                          const int32_t* res_layer, const uint8_t* cache_base,
+                          const unsigned long long* slot_off, long long blob, int32_t* plan,
+                          long long capx, void* stream, uint32_t* plan_err) {
+    cudaStream_t st = (cudaStream_t) stream;
+    volatile uint32_t* err = (volatile uint32_t*) plan_err;
+    if (n_tok == 1) {
+        route_and_plan_256x8_t1_kernel<<<1, 32, 0, st>>>(logits, ids, weights, res_layer, cache_base, slot_off, blob, plan, capx, err);
+    } else if (n_tok <= 4) {
+        route_and_plan_256x8_m4_kernel<<<1, dim3(32, n_tok), 0, st>>>(logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob,
+                                                                       plan, capx, err);
+    } else if (n_tok <= 8) {
+        route_and_plan_256x8_m8_kernel<<<1, dim3(32, n_tok), 0, st>>>(logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob,
+                                                                       plan, capx, err);
+#if STRATA_VERIFY_MAX_T >= 16
+    } else {
+        route_and_plan_256x8_w64_kernel<<<1, dim3(32, 16), 0, st>>>(logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob,
+                                                                    plan, capx, err);
+#endif
+    }
+    check("route_and_plan_256x8");
+}
+void route_and_hits_plan_publish_256x8(const float* logits, int32_t* ids, float* weights, int n_tok,
+                                       const int32_t* res_layer, const uint8_t* cache_base,
+                                       const unsigned long long* slot_off, long long blob, int32_t* plan,
+                                       long long capx, const float* x, int n_embd,
+                                       float* m_x, int32_t* m_ids, uint32_t* m_seq, uint32_t ring_val,
+                                       void* stream) {
+    route_and_hits_plan_publish_256x8_kernel<<<1, dim3(32, 8), 0, (cudaStream_t) stream>>>(
+        logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx,
+        x, n_embd, m_x, m_ids, m_seq, ring_val, 1);
+    check("route_and_hits_plan_publish_256x8");
+}
 #endif
 void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                         const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,

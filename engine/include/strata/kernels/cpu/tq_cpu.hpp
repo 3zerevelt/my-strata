@@ -63,6 +63,9 @@ const char* tq_isa_name(TqIsa isa);
 
 /// The 32768 x 4 int16 state table of the fork's types (filled on first use; thread-safe).
 const int16_t* tq_state_table();
+/// The 2048-entry packed (int16_t[2] -> uint32_t) codebook pair table (8 KiB, L1d-resident) for TQP5/6/7:
+/// tq_pair_table()[((s & 0x7FFFu) * 0x9e3779b1u) >> 21] has the exact same 32 bits as tq_state_table()[4*s + 0..1].
+const uint32_t* tq_pair_table();
 /// The same for the computed codebook of TQK5X / TQK4X (tq_computed.hpp).
 const int16_t* tq_state_table_computed();
 /// The table a type decodes with.
