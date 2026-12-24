@@ -171,13 +171,22 @@ inline std::vector<std::pair<std::string, std::string>> white_wmma_env() {
         {"STRATA_PF_P1A", "1"},
         {"STRATA_PF_P1A_L2", "1"},
         {"STRATA_DFLASH_WMMA", "1"},
+        {"STRATA_DF2_ATTN_V5_F16KV", "1"},
+        {"STRATA_DF2_CTX_FUSE", "1"},
         {"STRATA_HIP_FAST_DEC", "1"},
+        {"STRATA_GR_RDNA_Q8_MODE", "3"},
         {"STRATA_GDN_CHUNKED", "1"},
         {"STRATA_GDN_FUSE", "1"},
     };
 #if defined(STRATA_Q4_OPT)
+    // #8854 verified DFlash2 stack on q4_lite (2.142 -> 1.648 ms/rd, -23.1%, -9 MiB VRAM; replaces slower DF2_GEMM_WMMA):
     t.push_back({"STRATA_DF2_HEAD_Q4", "1"});
-    t.push_back({"STRATA_DF2_GEMM_WMMA", "1"});
+    t.push_back({"STRATA_DF2_HEAD_FUSED_TOPK", "1"});
+    t.push_back({"STRATA_DF2_Q8_HIP_AUTO", "1"});
+    t.push_back({"STRATA_DF2_Q4_REPACK", "1"});
+#else
+    // #8854 verified DFlash2 stack on flash_next (2.470 -> 2.296 ms/rd, -7.0%, -24 MiB VRAM -> +10 expert cache slots):
+    t.push_back({"STRATA_DF2_Q4_FAST", "1"});
 #endif
     return t;
 }

@@ -335,6 +335,7 @@ from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_EN
                             tool_choice_of, unmark_think_literals, thinking_enabled)
 from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
 from serve import appendlog  # noqa: E402
+from serve.fifo_lock import FifoLock  # noqa: E402
 from serve.hy4_flash_pictures import Hy4FlashPictures
 from serve import runconfig  # noqa: E402
 from serve import expert_heat  # noqa: E402
@@ -4589,8 +4590,9 @@ class Service:
                  fit_max_tokens: bool = True):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
-        # #10018: thinking of latest replies keyed by answer/tool-call text alongside the end of the prompt it answered
+        # #10018/#11314: thinking of latest replies keyed by conversation digest (turn_reasoning) and by answer/tool-call text
         self.recent_reasoning: collections.OrderedDict[str, list[tuple[str, str]]] = collections.OrderedDict()
+        self.turn_reasoning: collections.OrderedDict[bytes, str] = collections.OrderedDict()    # the same by _turn_digests
         self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
         self.strict_model: bool = os.environ.get("STRATA_STRICT_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
@@ -4616,7 +4618,7 @@ class Service:
         self.shared_path = None                       # where they are kept between starts (next to the config)
         self.config_effort = None                     # #1641: the config's "reasoning_effort": the level for requests with none
         self.keep_awake = None                        # #1727 (opt-in): serve.keepawake.KeepAwake, the config's "prevent_sleep"
-        self.fifo = threading.Lock()
+        self.fifo = FifoLock()                        # #11411: the engine's single turn, in arrival order
         self.slot_save_path = None                    # --slot-save-path: /slots/0?action=save|restore (off when None)
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
@@ -4858,13 +4860,14 @@ class Service:
             with self.fifo:
                 yield
             return
+        since = time.perf_counter()
         while True:
             if cancel is not None and cancel.is_set():
                 raise QueueCancelled("the client disconnected while waiting for the engine")
             left = deadline - time.monotonic()
             if left <= 0:
                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-            if self.fifo.acquire(timeout=min(0.1, left)):
+            if self.fifo.acquire(timeout=min(0.1, left), since=since):
                 break
         try:
             if cancel is not None and cancel.is_set():
@@ -5997,7 +6000,8 @@ class Service:
         if cancel is None:
             self.fifo.acquire()
         else:
-            while not self.fifo.acquire(timeout=0.25):
+            since = time.perf_counter()                 # #11411: its place in line, kept between two tries
+            while not self.fifo.acquire(timeout=0.25, since=since):
                 if cancel.is_set():
                     raise ClientGone()
         try:
@@ -6075,7 +6079,9 @@ class Service:
         if getattr(self, "ling32", False):   # the thinking switch is always explicit (the template's own default is ON): the request's, else the config's `thinking`
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
         fetched = self._note_unreadable_tool_images(messages, cancel)
-        self._restore_reasoning(messages, log=kwargs.get("enable_thinking") is not False)
+        thread = self._restore_reasoning(messages, log=kwargs.get("enable_thinking") is not False)
+        if cancel is not None:
+            cancel._strata_thread = thread      # #11314: for _remember_reasoning when this request's reply finishes
         ids, closed = self._encode_prompt(messages, tools, kwargs)
         encoded_ids = ids
         thinking = thinking_enabled(kwargs)
@@ -6457,12 +6463,46 @@ class Service:
             norm.append([name, args])
         return text + ("\n\0" + json.dumps(norm, sort_keys=True, ensure_ascii=False) if norm else "")
 
-    def _remember_reasoning(self, ids, thinking, content, calls, reasoning):
-        """#10018: keep a finished reply's thinking keyed by its answer alongside the decoded end of its prompt."""
+    @classmethod
+    def _turn_digests(cls, messages) -> list[bytes]:
+        """#11314: For each message, a digest of the conversation up to and with it, without system messages (a date in
+        them may change) and without thinking: the same whether a client sends the thinking back or not."""
+        h, out = hashlib.blake2b(digest_size=16), []
+        for m in messages:
+            role, content = m.get("role"), m.get("content")
+            if role == "assistant":
+                content = cls._answer_key(content, m.get("tool_calls"))
+            elif isinstance(content, list):
+                text = [p.get("text") or "" if isinstance(p, dict) and p.get("type") == "text"
+                        else json.dumps(p, sort_keys=True, default=str)
+                        for p in content]
+                content = "\0".join(text)
+            if role not in ("system", "developer"):
+                data = f"{role}\0{content or ''}".encode("utf-8", "surrogatepass")
+                h.update(len(data).to_bytes(8, "little") + data)
+            out.append(h.digest())
+        return out
+
+    @staticmethod
+    def _turn_key(before: bytes, answer: str) -> bytes:
+        return hashlib.blake2b(before + answer.encode("utf-8", "surrogatepass"), digest_size=16).digest()
+
+    TURN_REASONING_MAX = 16384      # turns whose thinking is kept by digest (about 2 KB each)
+
+    def _remember_reasoning(self, ids, thinking, content, calls, reasoning, thread=None):
+        """#10018/#11314: keep a finished reply's thinking by conversation digest (`thread`) and by answer."""
         key = self._answer_key(content, calls)
         if key and not reasoning and thinking:
             print(f"[strata] reasoning not remembered: the reply ({len(key)} chars) had no thinking", flush=True)
-        if not key or not reasoning:
+        if not key:
+            return
+        if isinstance(thread, bytes):      # (also that it had none: then no other reply's is put there)
+            turn = self._turn_key(thread, key)
+            self.turn_reasoning[turn] = reasoning
+            self.turn_reasoning.move_to_end(turn)
+            while len(self.turn_reasoning) > self.TURN_REASONING_MAX:
+                self.turn_reasoning.popitem(last=False)
+        if not reasoning:
             return
         written = self.recent_reasoning.setdefault(key, [])
         written.append((self.tok.decode(ids[-160:]), reasoning))
@@ -6472,23 +6512,33 @@ class Service:
             self.recent_reasoning.popitem(last=False)
 
     def _restore_reasoning(self, messages, log=True):
-        """#10018: restore reasoning_content dropped by OpenAI clients so multi-turn prompts reuse the KV prefix."""
+        """#10018/#11314: restore reasoning_content dropped by OpenAI clients by full-thread digest (falling back to
+        answer+tail only if the client altered an earlier message). -> digest of `messages`."""
+        digests = self._turn_digests(messages)
+        thread = digests[-1] if digests else None
         if not self.recent_reasoning:
-            return
+            return thread
         for i, m in enumerate(messages):
             if m.get("role") != "assistant" or (m.get("reasoning_content") or "").strip():
                 continue
             key = self._answer_key(m.get("content"), m.get("tool_calls"))
-            r = self._reasoning_for(self.recent_reasoning.get(key), messages[i - 1] if i else None)
+            turn = self._turn_key(digests[i - 1], key) if i and key else None
+            r = self.turn_reasoning.get(turn)
+            if r is not None:
+                self.turn_reasoning.move_to_end(turn)
+            else:
+                r = self._reasoning_for(self.recent_reasoning.get(key), messages[i - 1] if i else None)
             if r:
                 m["reasoning_content"] = r
-                self.recent_reasoning.move_to_end(key)
-            elif log and key and m is messages[-2 if len(messages) > 1 else -1]:
+                if key in self.recent_reasoning:
+                    self.recent_reasoning.move_to_end(key)
+            elif r is None and log and key and m is messages[-2 if len(messages) > 1 else -1]:
                 best = max(self.recent_reasoning, key=lambda k: len(os.path.commonprefix([k, key])))
                 n = len(os.path.commonprefix([best, key]))
                 print(f"[strata] reasoning not restored: the previous answer ({len(key)} chars) matches none of the "
                       f"last {len(self.recent_reasoning)}; nearest ({len(best)} chars) differs at char {n}: "
                       f"sent {key[n:n + 40]!r}, written {best[n:n + 40]!r}", flush=True)
+        return thread
 
     @staticmethod
     def _reasoning_for(written, before):
@@ -6530,7 +6580,8 @@ class Service:
                 elif item[0] == "event" and item[1].kind == "tool_call" and item[1].call is not None:
                     calls.append(item[1].call)
                 elif item[0] == "done":
-                    self._remember_reasoning(ids, thinking, "".join(content), calls, "".join(reasoning).strip())
+                    self._remember_reasoning(ids, thinking, "".join(content), calls, "".join(reasoning).strip(),
+                                             getattr(cancel, "_strata_thread", None))
                 yield item
         finally:
             if counted:
@@ -6743,7 +6794,7 @@ class Service:
                     left = deadline - time.monotonic() if deadline is not None else QUEUE_BEAT_S
                     if left <= 0:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-                    got = self.fifo.acquire(timeout=min(QUEUE_BEAT_S, left))
+                    got = self.fifo.acquire(timeout=min(QUEUE_BEAT_S, left), since=waiting)     # #11411: keeps its place between two beats
                     if got:
                         if cancel.is_set():
                             self.fifo.release()
@@ -7761,6 +7812,7 @@ def make_handler(svc: Service):
 
         record = None                                       # #332: this request's monitor record, if kept
         watch_done = None                                   # #430 #431: stops this request's disconnect watcher
+        watch_lock = None                                   # #11391: set with watch_done (_watch_client)
         cancel_event = None                                 # active generation owned by this handler
         body_read = False                                   # whether a handler took this request's body
         DRAIN_SECONDS = 5                                   # the longest an unread body is read and dropped
@@ -7934,6 +7986,8 @@ def make_handler(svc: Service):
             was done.  Every 0.5 s: the socket readable with nothing to read (EOF) means the client closed it.  A
             request is HTTP/1.0 and fully read here, so no later bytes are expected - data is not a hang-up."""
             done = self.watch_done = threading.Event()
+            # #11391: one lock serializes the watcher's EOF decision with _json retiring a finished response
+            self.watch_lock = threading.Lock()
             self.cancel_event = cancel
             # #5004 (the config's "api_keys"): carry the key this request arrived on to Service.run(), where the
             # per-key limits count it.  Every inference path watches its cancel Event right after creating it.
@@ -7951,9 +8005,12 @@ def make_handler(svc: Service):
                         gone = True
                     except (OSError, ValueError):            # the socket was closed here: the request has ended
                         return
-                    if gone and not done.is_set():
-                        self._note(outcome="disconnected")
-                        svc.note_client_disconnect(cancel)
+                    if gone:
+                        with self.watch_lock:                # #11391: decided against a retiring _json
+                            if done.is_set():
+                                return
+                            self._note(outcome="disconnected")
+                            svc.note_client_disconnect(cancel)
                         return
 
             threading.Thread(target=watch, daemon=True, name="strata-client-watch").start()
@@ -8014,6 +8071,10 @@ def make_handler(svc: Service):
                     for key in ("error", "usage", "timings"):
                         if key in obj:
                             self.record[key] = obj[key]
+            # #11391: the response is complete; retire the watcher before sending so fast-closing clients aren't mislogged
+            if self.watch_done is not None:
+                with self.watch_lock:
+                    self.watch_done.set()
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             for k, v in (headers or {}).items():

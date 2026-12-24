@@ -32,6 +32,8 @@ default_max = false
 
 [env]
 # All Flash-Next gfx1101 winners are baked into engine/include/strata/core/white_defaults.hpp
+# #10584 (0-ULP bit-exact): strided PCIe IQ3_S/IQ2_S decode -> full mode-8 + 16-byte COPY16 (+0.40% med, 6/6 faster, -63 MiB VRAM)
+STRATA_HIP_EXP_STRIDED8 = "1"
 
 [desktop]
 context = 262144

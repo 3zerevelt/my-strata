@@ -27,6 +27,7 @@ tap = "block-input"
 fallback = "none"
 spec = 6
 draft_conf = 0.35
+lookup_edit = true
 mtp_spec = 4
 mtp_draft_conf = 0.50
 

@@ -64,7 +64,7 @@ Every model serves on **port `8095`** using standard **OpenAI** (`/v1/chat/compl
 When you run a command like `./bin/wllm desktop qwen4` with no extra flags, everything below is already turned on and tuned for `white`:
 
 - **Hardware tuning is baked in:** All RX 7800 XT GPU and Ryzen 5700X CPU speedups are built into the engine automatically — no environment variables or manual tuning needed.
-- **Speculative drafting is on (`DFlash2`):** A tiny helper model predicts several words ahead and the main model verifies them in one step. On Qwen4, it uses an agent-tuned drafter (`DFlash2-Agent`) that massively speeds up coding and tool calls with **zero loss in answer quality** (only exact target tokens are accepted).
+- **Speculative drafting is on (`DFlash2` + repeated-edit lookup):** A tiny helper model predicts several words ahead and the main model verifies them in one step. On Qwen4, it uses an agent-tuned drafter (`DFlash2-Agent`) plus repeated-edit lookup (`--lookup-edit`, up to `+13%` faster on bulk file edits) that massively speed up coding, refactors, and tool calls with **zero loss in answer quality** (only exact target tokens are accepted).
 - **256K context window (`262,144` tokens):** Large enough for full multi-file codebases and long conversations, while keeping Qwen4 fitting 100% inside GPU memory in Max Mode. (Qwen4 can stretch to 1 million tokens anytime with one flag.)
 - **Desktop & memory protection:** Because `white` has no swap, Desktop Mode reserves `2 GB` of GPU memory for Qwen4 (`3 GB` for Flash-Next), caps RAM usage on large models, runs a memory safety watchdog (`wllm-memguard`), and flushes file caches cleanly when you run `wllm down` so switching models stays smooth.
 - **Text-only by default (Vision off):** Keeps ~1 GB of RAM free unless you ask for image reading.
@@ -152,16 +152,16 @@ Two numbers matter when judging feel:
 | Profile & Mode | Typical Writing (`tok/s`) | Coding / Agent Writing (`tok/s`) | Reading Speed (`5K–26K+` `ppts`) | Deep Context Writing (`tok/s`) | RAM Left Free |
 |---|---:|---:|---:|---:|---:|
 | **`qwen4`** — Desktop | **183** *(159 prose)* | **236** code *(pk 261)* · **254** agent *(260–268 tools)* | **3,600 – 4,100** | **241** @ `26K` · **182** @ `77K` | **~42 GB** *(~34 GB @ 1M)* |
-| **`qwen4`** — Max `256K` *(all-GPU)* | **191** *(167 prose)* | **242** code *(pk 264)* | **3,670 – 4,230** | **223** @ `26K` · **196** @ `77K` | **~42 GB** |
+| **`qwen4`** — Max `256K` *(all-GPU)* | **195** *(182 prose)* | **257** code *(pk 281)* · **293** bulk edits | **3,630 – 4,230** | **222** @ `26K` · **196** @ `77K` | **~42 GB** |
 | **`qwen4`** — Max `1M` \* | **186** *(159 prose)* | **235** code *(pk 270)* | **3,320 – 4,015** *(3,470 @ 261K)* | **207** @ `26K` · **116** @ `261K` | **~34 GB** |
 | **`qwen4-4bit`** — Desktop | **144** *(128 prose)* | **162** code *(pk 172)* · **168** agent *(168–200 tools)* | **3,340 – 3,880** | **144** @ `26K` | **~35 GB** |
-| **`qwen4-4bit`** — Max | **145 – 146** *(130–132 prose)* | **165 – 168** code *(pk 183)* | **3,560 – 4,070** | **140 – 156** @ `26K` · **97** @ `77K` | **~36 GB** |
-| **`flash-gyro-l`** — Desktop | **47 – 49** *(46–47 prose)* | **58 – 59** code *(pk 61)* | **1,040 – 1,410** | **38** @ `26K` | **~11 GB** |
+| **`qwen4-4bit`** — Max | **148** *(134 prose)* | **164 – 168** code *(pk 183)* | **3,580 – 4,070** | **147 – 156** @ `26K` · **97** @ `77K` | **~36 GB** |
+| **`flash-gyro-l`** — Desktop | **47 – 49** *(46–48 prose)* | **58 – 60** code *(pk 61)* | **1,040 – 1,410** | **38** @ `26K` | **~11 GB** |
 | **`flash-iq3s`** — Desktop | **64** *(60 prose)* | **73** code *(pk 77)* | **930 – 1,790** | **43** @ `26K` | **~11 GB** |
-| **`flash-iq3s`** — Max | **80** *(76 prose)* | **93** code *(pk 96)* | **1,680 – 2,160** | **50** @ `26K` · **46 – 48** @ `77K` | **~4.7 – 5.1 GB** |
-| **`flash-ud-iq4xs`** — Max only | **61** *(60 prose)* | **72** code *(pk 74)* | **810 – 1,715** | **43** @ `26K` · **34 – 35** @ `102K+` | **~2.3 – 3.9 GB** |
+| **`flash-iq3s`** — Max | **82** *(76 prose)* | **96** code *(pk 102)* | **1,690 – 2,160** | **52** @ `26K` · **46 – 48** @ `77K` | **~4.7 – 5.1 GB** |
+| **`flash-ud-iq4xs`** — Max only | **61** *(60 prose)* | **72 – 74** code *(pk 74)* | **810 – 1,715** | **43** @ `26K` · **34 – 35** @ `102K+` | **~2.3 – 3.9 GB** |
 
-*\* `qwen4` Max `1M` was measured before switching the default drafter to `DFlash2-Agent`; all Desktop and Max `256K` rows reflect the current `DFlash2-Agent` default (`flash-iq3s-abliterated` matches `flash-iq3s`, and `flash-ud-iq4xs-unsloth` matches `flash-ud-iq4xs`). Image encoding with `--vision` takes `~1.0 s` on Qwen4 and `~4.2–4.8 s` on Flash-Next (`0` VRAM).*
+*\* `qwen4` Max `1M` was measured before switching to `DFlash2-Agent` and the `2026-12-24` Option C HIP/DFlash2 speedups (`qwen4` Desktop and `flash-iq3s` Desktop also pre-date Option C and inherit the same GPU speedups). All Max `256K` rows reflect the current `2026-12-24` build (`flash-iq3s-abliterated` matches `flash-iq3s`, and `flash-ud-iq4xs-unsloth` matches `flash-ud-iq4xs`). Image encoding with `--vision` takes `~1.0 s` on Qwen4 and `~4.2–4.8 s` on Flash-Next (`0` VRAM).*
 
 ---
 

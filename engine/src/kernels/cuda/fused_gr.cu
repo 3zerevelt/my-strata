@@ -40,6 +40,8 @@
 namespace strata::kernels {
 bool rdna_gr_enabled();
 bool rdna_gr_q8_enabled();
+bool rdna_gr_q8_raw_enabled();
+bool rdna_gr_q8_no_cnt();
 void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* stream,
                         unsigned long long* sb = nullptr, int si = 0);
 void rdna_gr_up_q8_multi(const FusedGrArgs* a, int n_tok, float* part, float* ssg, void* stream);
@@ -5501,7 +5503,8 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
     // S26 STRATA_QFUSE: every token needs its q8_1 destination; gr_up_q32_kernel / gr_up_q8_q32_kernel own whole 32-col
     // groups and need no atomic counter buffer (q8_cnt is only used when STRATA_QFUSE_HC_LOCAL=0 or STRATA_HC_REQ8)
 #if !STRATA_GR_FAST_BUILD
-    const bool q32_no_cnt = qfuse_hc_local() && a[0].s_down == nullptr && !rdna_gr_enabled();
+    const bool q32_no_cnt = qfuse_hc_local() && a[0].s_down == nullptr &&
+                            (!rdna_gr_enabled() || (a[0].q8_down != nullptr && a[0].q8_up != nullptr && rdna_gr_q8_no_cnt()));
 #else
     const bool q32_no_cnt = false;
 #endif
@@ -5512,6 +5515,16 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
     m.xn = xn_scratch;
     m.T = n_tok;
     cudaStream_t st = (cudaStream_t) stream;
+    if (a[0].q8_down != nullptr && a[0].q8_up != nullptr && rdna_gr_q8_raw_enabled() &&
+        (!q8 || a[0].q8_cnt != nullptr || q32_no_cnt)) {
+        rdna_gr_read_multi(m.a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0);
+        const cudaError_t er = cudaGetLastError();
+        if (er != cudaSuccess) {
+            std::fprintf(stderr, "fused_gr_read_multi rdna_q8_raw: %s\n", cudaGetErrorString(er));
+            std::exit(1);
+        }
+        return q8;
+    }
     if (a[0].q8_down != nullptr && a[0].q8_up != nullptr) {   // inject: Q8_0 copy, or the BF16 rows
         launch_q8(m, xn_scratch, st, stamp_buf, stamp_i0);   // S23 experiment: STRATA_HC_Q8=1
         const cudaError_t eq = cudaGetLastError();

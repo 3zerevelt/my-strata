@@ -20,6 +20,7 @@ CMAKE_BIN="${CMAKE_BIN:-$(command -v cmake)}"
 
 CORE_PARITY_TARGETS=(
   white_defaults_test
+  repeated_edit_test
   dot_x4_policy_test
   gr_parity
   native_dense_types_parity
@@ -33,6 +34,8 @@ CORE_PARITY_TARGETS=(
   ple_reader_test
   tqp_cpu_test
   iq_avx2_parity
+  elementwise_parity
+  dflash2_q4_parity
 )
 
 usage() {
@@ -116,6 +119,8 @@ build_engine() {
     STRATA_KQ_SPLIT=1 "$bdir/iq_multi_parity"
     STRATA_EXP_MODE=0 "$bdir/native_grouped_parity"
     "$bdir/verify_parity" --selftest
+    "$bdir/elementwise_parity"
+    "$bdir/dflash2_q4_parity"
     echo "=== Core parity PASS ($preset) ==="
   fi
 

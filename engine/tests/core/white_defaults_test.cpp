@@ -33,7 +33,9 @@ int main() {
         return 1;
     }
     if (find_kv(wm, "STRATA_HIP_WMMA") != "1" || find_kv(wm, "STRATA_GDN_FUSE") != "1" ||
-        find_kv(wm, "STRATA_GDN_CHUNKED") != "1" || find_kv(wm, "STRATA_HIP_FAST_DEC") != "1") {
+        find_kv(wm, "STRATA_GDN_CHUNKED") != "1" || find_kv(wm, "STRATA_HIP_FAST_DEC") != "1" ||
+        find_kv(wm, "STRATA_GR_RDNA_Q8_MODE") != "3" ||
+        find_kv(wm, "STRATA_DF2_ATTN_V5_F16KV") != "1" || find_kv(wm, "STRATA_DF2_CTX_FUSE") != "1") {
         std::fprintf(stderr, "FAIL: shared WMMA defaults wrong\n");
         return 1;
     }
@@ -57,7 +59,9 @@ int main() {
         find_kv(ex, "STRATA_VERIFY_DEVICE_HITS") != "1" || find_kv(ex, "STRATA_FUSE_WAIT") != "1" ||
         find_kv(ex, "STRATA_FUSE_HITS") != "1" || find_kv(ex, "STRATA_ONE_TOKEN_COMMIT") != "1" ||
         find_kv(ex, "STRATA_DEQUANT_SIDE") != "1" || !find_kv(ex, "STRATA_PLE_BONUS_EARLY").empty() ||
-        find_kv(wm, "STRATA_DF2_HEAD_Q4") != "1" || find_kv(wm, "STRATA_DF2_GEMM_WMMA") != "1") {
+        find_kv(wm, "STRATA_DF2_HEAD_Q4") != "1" || find_kv(wm, "STRATA_DF2_HEAD_FUSED_TOPK") != "1" ||
+        find_kv(wm, "STRATA_DF2_Q8_HIP_AUTO") != "1" || find_kv(wm, "STRATA_DF2_Q4_REPACK") != "1" ||
+        !find_kv(wm, "STRATA_DF2_GEMM_WMMA").empty()) {
         std::fprintf(stderr, "FAIL: q4_lite defaults wrong\n");
         return 1;
     }
@@ -76,6 +80,7 @@ int main() {
         find_kv(ex, "STRATA_SIDE_MIXER") != "2" || find_kv(ex, "STRATA_ADAPT_FETCH_RESIDENT") != "1" ||
         find_kv(ex, "STRATA_FETCH_BLOCKS") != "16" || find_kv(ex, "STRATA_PLE_BONUS_EARLY") != "1" ||
         find_kv(ex, "STRATA_QSA_ROWS") != "1" || find_kv(ex, "STRATA_VERIFY_QDEDUP") != "1" ||
+        find_kv(wm, "STRATA_DF2_Q4_FAST") != "1" ||
         !find_kv(wm, "STRATA_DF2_HEAD_Q4").empty() || !find_kv(wm, "STRATA_DF2_GEMM_WMMA").empty()) {
         std::fprintf(stderr, "FAIL: flash_next baked defaults missing or regressed\n");
         return 1;

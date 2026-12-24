@@ -225,6 +225,7 @@ def build_runtime_config(
     draft_model_override: str | None,
     spec_override: int | None,
     draft_conf_override: float | None,
+    lookup_edit: bool | None = None,
     vram_reserve_override: int | None,
     ram_budget_override: float | None,
     use_mmap: bool,
@@ -344,7 +345,14 @@ def build_runtime_config(
             args += ["--spec", str(spec_val)]
         if conf_val is not None:
             args += ["--draft-conf", str(conf_val)]
+        lookup_edit_on = lookup_edit if lookup_edit is not None else bool(draft_cfg.get("lookup_edit", False))
+        if lookup_edit is True and prof["engine"] != "qwen4":
+            die("--lookup-edit is only supported on qwen4 profiles")
+        if lookup_edit_on and prof["engine"] == "qwen4" and not exact_ref and str(draft_cfg.get("fallback", "none")) != "mtp":
+            args.append("--lookup-edit")
     elif draft_mode == "mtp":
+        if lookup_edit is True:
+            die("--lookup-edit requires drafter='dflash2' (incompatible with 'mtp')")
         mtp_dir = resolve_path(draft_cfg.get("mtp_dir"))
         if not mtp_dir or not Path(mtp_dir).is_dir():
             die(f"profile {prof['name']!r} has no MTP drafter directory on disk (mtp_dir={mtp_dir!r})")
@@ -363,6 +371,8 @@ def build_runtime_config(
         if conf_val is not None:
             args += ["--draft-conf", str(conf_val)]
     elif draft_mode == "off":
+        if lookup_edit is True:
+            die("--lookup-edit requires drafter='dflash2' (incompatible with 'off')")
         # Native IQ packs require --spec >= 2; omitting --draft/--mtp disables neural drafting.
         args += ["--spec", "2"]
     else:
@@ -521,6 +531,7 @@ def cmd_serve(args: argparse.Namespace, mode: str) -> None:
         draft_model_override=args.draft_model,
         spec_override=args.spec,
         draft_conf_override=args.draft_conf,
+        lookup_edit=args.lookup_edit,
         vram_reserve_override=args.vram_reserve,
         ram_budget_override=args.ram_budget,
         use_mmap=use_mmap,
@@ -769,6 +780,7 @@ def add_serve_flags(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--draft-model", default=None, help="override DFlash2 .pack file path")
     sp.add_argument("--spec", type=int, default=None, help="override speculative draft length")
     sp.add_argument("--draft-conf", type=float, default=None, help="override draft confidence threshold")
+    sp.add_argument("--lookup-edit", action=argparse.BooleanOptionalAction, default=None, help="override Qwen4 DFlash2 repeated-edit drafter (--lookup-edit)")
     sp.add_argument("--vram-reserve", type=int, default=None, help="override --vram-reserve-mib")
     sp.add_argument("--ram-budget", type=float, default=None, help="override --resident-budget-gib")
     sp.add_argument("--mmap", action="store_true", help="force mmap-experts fallback")

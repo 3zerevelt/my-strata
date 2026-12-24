@@ -2,7 +2,7 @@
 
 *Deep hardware roofline, GPU/CPU profiling, and rejected-experiments ledger for contributors. Looking to run a model instead? Start with [README.md](../README.md) or [REFERENCE.md](REFERENCE.md).*
 
-Date: 2026-12-12 (updated post-Phase F5, Live Hyprland Desktop verification & `#9686` A/B, 2026-12-15, `e9feb9b26`)  
+Date: 2026-12-12 (updated post-Option C `#10787`/`#10584`/`#8854`, 2026-12-24)  
 Engine: `build/white-flash-next/strata-flash-next` (`flash_next` geometry; baseline captured at `37f519649` — `opt 0.1.77` defaults + `#8433` — followed by Phases F1–F5 in commits `3b8e681ce`..`319dbe053`)  
 Geometry (`geometry.hpp` / `flash_next.hpp`): `48` layers (`12 × (3 GDN + 1 QSA)`), `n_embd=2560`, `hc=4`, `hc_lr=320`, `512` experts (`10` routed + `1` shared, `n_ff=640`, `24,576` total), `24Q/2KV` (`hd=256`, QSA top-k `2048`), `48` GDN value heads, `262,144` native context, `51 GiB` `Q8_0` PLE table (direct NVMe).
 
@@ -82,6 +82,7 @@ Captured with `--cycle 1,2,4,6`, `STRATA_VERIFY_PROFILE=1`, `STRATA_DF2_TIMING=1
 ### DFlash2 Draft Pass Breakdown (`STRATA_DF2_PROFILE=1` / graphed `STRATA_DF2_TIMING=1`)
 - **Graphed GPU draft time (baseline):** **`1.849 ms`** (`ud`), **`1.845 ms`** (`iq3s`), **`2.001 ms`** (`gyro-l`).
 - **Ungraphed per-stage (`2.24–2.38 ms`):** `native_mmvq` (draft head): `0.412 ms` (`Q6_K` `ud`/`iq3s`) / `0.569 ms` (`Q8_0` `gyro-l`), `gemm:gp`: `0.314–0.318 ms`, `df2_attention`: `0.180–0.183 ms`, `gemm:mlp.down_proj`: `0.170–0.174 ms`, `gemm:qp`: `0.159–0.163 ms`, `gemm:o_proj`: `0.134–0.136 ms`, `gemm:kp`: `0.119–0.121 ms`.
+- **Option C `#8854` HIP DFlash2 update (`2026-12-24`):** Baking `STRATA_DF2_ATTN_V5_F16KV=1` (with `gfx1101` native `v_dot2_f32_f16`), `STRATA_DF2_CTX_FUSE=1`, and `STRATA_DF2_Q4_FAST=1` cut profiled `flash-iq3s` DFlash2 from **`2.470 → 2.296 ms/rd` (`-7.0%`)** and saved **`24 MiB` drafter VRAM (`+10` expert cache slots `5,163 → 5,173`)**, lifting unprofiled Max decode `+1.12%` med / `+1.82%` prose (pk `102.7`). `STRATA_DF2_HEAD_RDNA=1` regressed `+0.128 ms/rd` (kept OFF).
 
 ---
 
@@ -194,9 +195,11 @@ Captured across `115` decode windows (`avg T = 5.23`, `4.45 tok/window`, `48.83 
 | `STRATA_MMVF_ROWS=0` on `flash_next` | `ud`, `iq3s` | `ud` `code 72.45 → 71.9`, `prose 58.2 → 57.65` | Net loss on `ud` (mixed on `iq3s`); keep `STRATA_MMVF_ROWS=1` |
 | `STRATA_GFX11_CHUNK=0` (`8192` auto cap) on Desktop | `flash-iq3s` | `13K` `1,600 → 1,393`, `26.1K` `1,787 → 1,384 ppts` (`-13%..-23%`) | Splits 13K/26K into 2× more chunks and still emits the benign `kfd_wait_on_events` `order:4` warning; keep `STRATA_GFX11_CHUNK=32` |
 | `#9686` `STRATA_HIP_MMVQ_IL=1` (stock `sm_80` table) | `flash-iq3s`, `flash-gyro-l` | `iq3s` `64.30 → 61.00` med (`-5.13%`), code `77.65 → 72.00` (`-7.28%`), prose `62.15 → 57.67` (`-7.20%`); `gyro-l` `0` eligible mats | `STRATA_HIP_FAST_DEC=1` (`rdna_q6k_mmvq` beats `il` on `40/40` `Q6_K` cells; `rdna_kq_mmvq` wins `Q4_K`/`Q5_K` `T>=4`); `gyro-l` is `100% Q8_0`. Kept opt-in OFF with `gfx1101` `IQ4_XS`+`Q3_K` table (`kIlRows_1101`, `e9feb9b26`) |
+| `#8854` `STRATA_DF2_HEAD_RDNA=1` | `flash-iq3s` | `+0.128 ms/rd` on DFlash2 `Q6_K` head | Slower than `native_mmvq` `Q6_K` head on `gfx1101`; kept OFF |
+| `#10584` `STRATA_HIP_EXP_STRIDED8=1` on `flash-ud-iq4xs` | `flash-ud-iq4xs` | `base [61.85, 62.70]` vs `s8 [61.65, 62.70]` (`-0.16%`, `4/4` 0-ULP) | Neutral on `ud` (baked only in `profiles/flash-iq3s.toml` where it won `+0.40%`, `6/6` faster, `-63 MiB` VRAM) |
 
-### 6.4 Final Verified F5 + Live Desktop Roofline State (`319dbe053` / `b71cb95be`, Zero Flags, `0` Fallbacks, `0/0 ms` Pauses)
-- **`flash-gyro-l` Live Hyprland Desktop (`r=3072`, `app.slice`):** **`47.3` med (`+16.5%`) / `57.95` code (pk `59.5`, `+25.2%`) / `45.65` prose**, `5K/13K/26.1K` `1,111 / 931 / 1,400` ppts, `26.1K` `38.0 tps` (`3/3`), `VRAM=13,601 MiB`, `min_ram=10,808 MiB`, `0` kernel/oomd entries *(matches logged-out Desk-sim `47.45 / 57.45`)*.
-- **`flash-iq3s` Live Hyprland Desktop (`r=3072`, `app.slice`):** **`64.15` med (`+3.3%`) / `73.4` code (pk `76.8`) / `60.3` prose**, `5K/13K/26.1K` `928 / 1,600 / 1,787` ppts, `26.1K` `42.5 tps` (`3/3`), `VRAM=13,603 MiB`, `min_ram=10,875 MiB`, `0` `systemd-oomd` entries. *(Note: `STRATA_DEQUANT_SIDE=1` also provides a repeatable `-0.50 ms/win` DFlash2 draft win `2.68 → 2.18 ms` by shifting DFlash2's stream modulo `GPU_MAX_HW_QUEUES=4` off the commit queue; benign-recovered `kfd_wait_on_events` `order:4` warning can occur on `5K→13K→26K` transitions when `40.5 GiB` pinned RAM + `13.1 GiB` clean `inactive_file` dip `Normal free` below `64.5 MB` `min` under `vm.compaction_proactiveness=0`.)*
-- **`flash-iq3s` Max (`r=256, kvr=20480`):** **`77.8` med (`+4.0%`) / `91.2` code (pk `94.1`) / `74.95` prose**, `5K/13K` `1,699 / 1,818` ppts, `76.6K` `2,162 ppts / 48.0 tps` (`3/3`), `min_ram=5,124 MiB`.
-- **`flash-ud-iq4xs` Max (`r=256, kvr=20480`):** **`60.45` med (`+2.1%`) / `71.85` code (pk `72.7`) / `58.05` prose**, `5K/13K` `884 / 1,322` ppts, `104.1K` `1,671 ppts / 34.5 tps` (`3/3`), `min_ram=3,055 MiB` @ 104K (`4,564` ready).
+### 6.4 Final Verified Post-Option-C Roofline State (`2026-12-24`, Zero Flags, `0` Fallbacks)
+- **`flash-gyro-l` Live Hyprland Desktop (`r=3072`, `app.slice`):** **`47.3` med (`+16.5%`) / `57.95` code (pk `59.5`, `+25.2%`) / `45.65` prose**, `5K/13K/26.1K` `1,111 / 931 / 1,400` ppts, `26.1K` `38.0 tps` (`3/3`), `VRAM=13,601 MiB`, `min_ram=10,808 MiB`, `0` kernel/oomd entries *(Option C `7.4.0-1` Desk-sim: `48.6` med / **`59.8` code / `47.9` prose**, `0/0 ms` pauses)*.
+- **`flash-iq3s` Live Hyprland Desktop (`r=3072`, `app.slice`):** **`64.15` med (`+3.3%`) / `73.4` code (pk `76.8`) / `60.3` prose**, `5K/13K/26.1K` `928 / 1,600 / 1,787` ppts, `26.1K` `42.5 tps` (`3/3`), `VRAM=13,603 MiB`, `min_ram=10,875 MiB`, `0` `systemd-oomd` entries.
+- **`flash-iq3s` Max (`r=256, kvr=20480`):** **`81.7` med (`+9.2%` vs pre-F1 `74.8`) / `95.55` code (pk `102.2`, first >100 tok/s Flash-Next!) / `76.35` prose**, `5K/13K/26.1K` `1,694 / 1,836 / 1,915` ppts, `26.1K` **`51.8 tps` (`3/3`)**, `min_ram=4,719 MiB`, **`0/0 ms` pauses** (`-87 MiB` VRAM saved by `#10584`+`#8854` eliminated the prior `13K` prefill TTM pause!).
+- **`flash-ud-iq4xs` Max (`r=256, kvr=20480`):** **`61.4` med / `74.1` code (pk `74.1`) / `60.2` prose** (`min_ram=3,612 MiB`; prior Option B `26.1K` `42.6 tps`, `104.1K` `1,671 ppts / 34.5 tps`, `3/3`).
