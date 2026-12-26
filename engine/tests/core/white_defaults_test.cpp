@@ -78,6 +78,7 @@ int main() {
         find_kv(ex, "STRATA_FUSE_WAIT") != "1" || find_kv(ex, "STRATA_FUSE_HITS") != "1" ||
         find_kv(ex, "STRATA_ONE_TOKEN_COMMIT") != "1" || find_kv(ex, "STRATA_DEQUANT_SIDE") != "1" ||
         find_kv(ex, "STRATA_SIDE_MIXER") != "2" || find_kv(ex, "STRATA_ADAPT_FETCH_RESIDENT") != "1" ||
+        find_kv(ex, "STRATA_ADAPT_ZERO_STALL") != "0" || find_kv(ex, "STRATA_ADAPT_PROMPT_WARM") != "0" ||
         find_kv(ex, "STRATA_FETCH_BLOCKS") != "16" || find_kv(ex, "STRATA_PLE_BONUS_EARLY") != "1" ||
         find_kv(ex, "STRATA_QSA_ROWS") != "1" || find_kv(ex, "STRATA_VERIFY_QDEDUP") != "1" ||
         find_kv(wm, "STRATA_DF2_Q4_FAST") != "1" ||

@@ -143,6 +143,8 @@ inline std::vector<std::pair<std::string, std::string>> white_exact_env() {
     t.push_back({"STRATA_DEQUANT_SIDE", "1"});
     t.push_back({"STRATA_ADAPT_FETCH", "2"});
     t.push_back({"STRATA_ADAPT_FETCH_RESIDENT", "1"});
+    t.push_back({"STRATA_ADAPT_ZERO_STALL", "0"});
+    t.push_back({"STRATA_ADAPT_PROMPT_WARM", "0"});
     t.push_back({"STRATA_FETCH_BLOCKS", "16"});
     t.push_back({"STRATA_PLE_BONUS_EARLY", "1"});
     t.push_back({"STRATA_PREFILL_CPU_SHARE_MAX", "8192"});

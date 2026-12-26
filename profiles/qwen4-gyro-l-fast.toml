@@ -1,0 +1,65 @@
+# agentionai Qwen4-35B-A3B Gyro-L-fast-noPLE (15.01 GiB: 12.34 GiB TQP6/TQP7 Hadamard-128 experts + 1.22 GiB Q4_K/Q5_K/Q6_K dense)
+# + shared Q8_0 PLE in RAM (20.27 GiB) + alesha-pro cvec (L1..39) + agentionai DFlash2-Agent (hybrid) + CPU vision
+# Winner of Option A head-to-head vs Gyro-L full Q8_0 dense (+7.0% Max med, +37.5% @ 26.1K, +6.1% Desk med, +8.3% Desk agent mean; -737 MiB).
+name = "qwen4-gyro-l-fast"
+description = "Qwen4-35B-A3B Gyro-L-fast (TQP6/TQP7 Hadamard-128, ~96% Max / ~82% Desk VRAM) + Q8_0 PLE in RAM"
+engine = "qwen4"
+family = "qwen4"
+model_name = "qwen4-35b-a3b-gyro-l-fast"
+modes = ["desktop", "max"]
+trained_context = 1048576
+reasoning_loop_recovery = "recover"
+
+native = "${WLLM_DATA_DIR}/models/qwen4-35b-a3b/Gyro-L/Qwen4-35B-A3B-Gyro-L-fast-noPLE.gguf"
+pack_dir = "${WLLM_DATA_DIR}/packs/qwen4-35b-a3b-gyro-l-fast"
+ple_gguf = "${WLLM_DATA_DIR}/models/qwen4-35b-a3b/ngram-Q8_0.gguf"
+expert_profile = "terminal/data/qwen4_strp_ranks.bin"
+hipblaslt_table = "tuning/gfx1101-q4lite-hipblaslt-100401.txt"
+vision_mmproj = "${WLLM_DATA_DIR}/models/qwen4-35b-a3b/mmproj-Qwen4-35B-A3B-BF16.gguf"
+
+[drafter]
+mode = "dflash2"
+model = "${WLLM_DATA_DIR}/dflash2/qwen4-35b-a3b-dflash2-agent.hybrid-selq4.pack"
+vocab = "terminal/data/draft_vocab.bin"
+tap = "block-input"
+fallback = "none"
+spec = 6
+draft_conf = 0.35
+lookup_edit = true
+
+[cvec]
+file = "${WLLM_DATA_DIR}/models/cvec/qwen4-35b-a3b-cvec-nht.gguf"
+scale = 1.0
+layer_range = "1,39"
+mode = "project"
+dir = "per-layer"
+default_desktop = true
+default_max = true
+
+[sampling_defaults]
+presence_penalty = 0.0
+
+[env]
+# Hadamard-128 experts disable MOE_SH9; STRATA_SH_STREAM=1 overlaps shared expert (~1.36 ms/win) with VRAM hits (-12.9% warm-up).
+STRATA_SH_STREAM = "1"
+
+[desktop]
+context = 262144
+kv = "int8"
+kv_resident = 20480
+vram_reserve_mib = 2048
+prefill = 8192
+pcie_frac = 0
+conv_cache_mib = 1024
+memguard_mib = 2500
+min_avail_mmap_mib = 24000
+
+[max]
+context = 262144
+kv = "int8"
+kv_resident = 20480
+vram_reserve_mib = 256
+prefill = 8192
+pcie_frac = 0
+conv_cache_mib = 1792
+memguard_mib = 1500

@@ -21,6 +21,9 @@ CMAKE_BIN="${CMAKE_BIN:-$(command -v cmake)}"
 CORE_PARITY_TARGETS=(
   white_defaults_test
   repeated_edit_test
+  pp_pool_tracker_test
+  async_promo_test
+  cpu_moe_pool_test
   dot_x4_policy_test
   gr_parity
   native_dense_types_parity
@@ -103,6 +106,10 @@ build_engine() {
   if [ "$RUN_PARITY" = 1 ]; then
     echo "=== Running core parity suite ($preset) ==="
     "$bdir/white_defaults_test"
+    "$bdir/repeated_edit_test"
+    "$bdir/pp_pool_tracker_test"
+    "$bdir/async_promo_test"
+    "$bdir/cpu_moe_pool_test"
     if [ "$preset" = "white-flash-next" ]; then
       "$bdir/file_expert_source_test"
     fi

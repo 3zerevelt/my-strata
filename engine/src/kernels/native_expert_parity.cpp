@@ -864,8 +864,8 @@ int check_load(const char* pack, const char* gguf) {
                  std::to_string(f.d_type));
     }
     std::printf("  experts: native_experts.txt v%d, %zu layers (%s/%s ...), %.2f GiB; hadamard block %d, %d layers folded\n",
-                lay.version, lay.fmt.size(), ggml_type_name((ggml_type) lay.fmt[0].gu_type),
-                ggml_type_name((ggml_type) lay.fmt[0].d_type), lay.total / 1073741824.0, hs.block, folded);
+                lay.version, lay.fmt.size(), strata::gguf_type_name((uint32_t) lay.fmt[0].gu_type),
+                strata::gguf_type_name((uint32_t) lay.fmt[0].d_type), lay.total / 1073741824.0, hs.block, folded);
     if (!strata::core::check_experts_gguf(gguf, lay, err)) fail("check_experts_gguf: " + err);
     else std::printf("  check_experts_gguf: ok\n");
     const std::vector<std::string> shards = strata::gguf_split_paths(gguf);

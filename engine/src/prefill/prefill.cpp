@@ -1,6 +1,7 @@
 // src/prefill/prefill.cpp - see include/strata/prefill/prefill.hpp.
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/prefill/prefill.hpp"
+#include "strata/prefill/pp_pool_tracker.hpp"
 #include "strata/core/tap_plan.hpp"
 #include "strata/prefill/lm_walk_rule.hpp"
 #include "strata/prefill/copy_events.hpp"
@@ -1746,6 +1747,7 @@ struct Prefill::Impl {
     // group count); the layer's tokens as q8_1 rows live in fr_xq (the same rows the few-row path quantizes), its scratch is the group's GU rows
     uint8_t* i8_rec = nullptr;
     uint8_t* stage_dev[RING_MAX] = {};
+    PpPoolTracker pp_tracker;
     int ring = STAGE;                        // the slots of this layout's ring (ring_slots)
     // THE PROMPT ROOM's resolved counts for this layout (carve): the rule's ring, the room's first slot (past the
     // staging buffers this layout holds), and the lender's slots on top of them.  `ring` is `room_at` + `room` while
@@ -2937,6 +2939,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
               std::to_string(o.failed_bytes >> 20) + " MiB)";
         return false;
     }
+    if (m.borrow_spill) m.pp_tracker.configure(0, 0, 0, 0, 0, 0, 0, 0);
     pf_mark("init: carve (all buffers of the chunk)", tr_last, o.tr_asked);
     if (pf_alloc_trace())
         std::fprintf(stderr, "prefill alloc trace: Alloc takes: %llu cudaMallocs, asked %lld MiB, free fell %lld MiB over them (bytes_needed counts %lld MiB for this chunk's own buffers; o.used %lld MiB)\n",
@@ -3095,6 +3098,9 @@ bool Prefill::carve(size_t T, void* alloc) {
             if (ring_room_active_) m.ring = m.ring_room_at + (int) room;   // the room is this prompt's: the ring counts it
         }
     }
+    const uint64_t ws_pre_hi = o.used;
+    const uint64_t ring_borrow_off = o.used;
+    int ring_borrow_count = 0;
     if (o.base == nullptr && nstage > 0) {
         // OWNED buffers: the ring in ONE allocation.  384 separate 2.7 MiB cudaMallocs each round up to a 2 MiB page
         // (~1.3 MiB a slot, ~0.5 GiB in all) that no count ever saw.  A borrowed region keeps its per-slot layout (and
@@ -3111,7 +3117,9 @@ bool Prefill::carve(size_t T, void* alloc) {
             m.stage_live[i] = false;                        // a new buffer: nothing of an earlier layout to wait for
             m.used_of[i] = i;
         }
+        ring_borrow_count = (m.borrowed && !m.borrow_spill && o.base != nullptr) ? nstage : 0;
     }
+    const uint64_t post_ring_lo = o.used;
     if (m.ring_room > 0) {   // THE PROMPT ROOM's slots: the lender's bytes, at the lender's address, taken from nobody
         for (int i = m.ring_room_at; i < m.ring_room_at + m.ring_room; ++i) {
             m.stage_dev[i] = (uint8_t*) ring_room_base_ + (size_t) (i - m.ring_room_at) * (size_t) MAXBLOB();
@@ -3122,6 +3130,14 @@ bool Prefill::carve(size_t T, void* alloc) {
     m.ple_emb = o.take<float>(T * N, ok);
     m.ple_norm = o.take<float>((size_t) strata::kernels::NG_HC_DIM, ok);
     take_stage(o, ss, s, m.stage, ok);
+    if (ok && m.borrowed && !m.borrow_spill && o.base != nullptr && !o.spilled) {
+        const uint64_t slot_stride = ((uint64_t) MAXBLOB() + 256 + 255) & ~255ull;
+        m.pp_tracker.configure(o.cap, 0, ws_pre_hi, post_ring_lo, o.used, ring_borrow_off, slot_stride, ring_borrow_count);
+    } else if (m.borrowed) {
+        // #11210: no tracked ranges (e.g. spilled/partial layout): configure(0, ...) keeps every lent slot touched
+        // even after lend() calls reset_borrow_tracking() following relayout().
+        m.pp_tracker.configure(0, 0, 0, 0, 0, 0, 0, 0);
+    }
     m.T = (int64_t) T;
     m.group_cap = pf_group_scratch() && !m.fused_bufs ? group_cap_rows(T, m.g->n_expert) : 0;
     if (m.group_cap > 0 || hcr) {   // activation evidence: once per layout (a chunk size), what the switches took
@@ -3201,6 +3217,18 @@ bool Prefill::idle(std::string& err) {
     return true;
 }
 
+bool Prefill::borrow_slot_touched(uint64_t rel_lo, uint64_t rel_hi) const {
+    return impl_ ? impl_->pp_tracker.slot_touched(rel_lo, rel_hi) : true;
+}
+
+void Prefill::reset_borrow_tracking() {
+    if (impl_) impl_->pp_tracker.reset_dirty();
+}
+
+int Prefill::pp_stg_used_hi() const {
+    return impl_ ? impl_->pp_tracker.stg_used_hi() : 0;
+}
+
 bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
                        std::string& err, const char** why) {
     Impl& m = *impl_;
@@ -3220,6 +3248,7 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     core::QsaState& st = mtp.kv_state_rw();
     if (off) return decline("STRATA_MTP_BATCH=0");
     if (n <= 0 || m.g == nullptr || m.region == nullptr) return decline("no prompt scratch region on this path");
+    if (m.borrowed) m.pp_tracker.note_workspace_active();
     if (st.kv_mode != 0 && !(st.kv_mode == 2 && ring_ok))
         return decline(st.kv_mode == 2 ? "the drafter's K/V is a ring and STRATA_MTP_BATCH_RING=0" : "the drafter's K/V mode is not paged/ring");
     if (st.kv_hybrid) return decline("the drafter's K/V is hybrid (kv_hybrid)");
@@ -4460,6 +4489,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     // the stall report asks this stream (the one the waits below block on) whether its work is done (#5718 follow-up)
     const core::WatchedStream watched("the prompt's GPU work", (void*) m.cs, m.device);
     const core::ModelGeometry& g = *m.g;
+    if (m.borrowed) m.pp_tracker.note_workspace_active();
     core::SessionState& ss = *m.ss;
     const auto t_start = Clock::now();
     const int64_t LB = stage_lb_, LE = stage_le_;
@@ -5064,6 +5094,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 const int sl = (int) (issued % (size_t) m.ring);
                 const auto th = Clock::now();
                 const size_t bytes = (size_t) lay0.blob_bytes(en.l);
+                m.pp_tracker.note_stg_slot(sl);
                 if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
                 if (en.job < 0) {
                     cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy);
@@ -5176,6 +5207,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const StreamEntry& en = seq[idx];
                             const auto th = Clock::now();
                             const size_t bytes = (size_t) lay0.blob_bytes(en.l);
+                            m.pp_tracker.note_stg_slot(sl);
                             if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
                             if (en.job < 0) {
                                 cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy);
@@ -5231,6 +5263,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     } else {
                         prev_rel = -1;
                     }
+                    m.pp_tracker.note_stg_slot(sl);
                     if (en.job < 0) {
                         cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy);
                         ++iss_dma;
@@ -6720,6 +6753,45 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                            detail::mmq_resident_sort_span(order.size(), MMQ_GROUP, sort_full),
                                                            tier_sort ? layer_res : nullptr,
                                                            layer_pin.empty() ? nullptr : layer_pin.data());
+                        } else if (!stream_all && on_peer.empty() && m.cache != nullptr && layer_res != nullptr &&
+                                   m.src != nullptr && !order.empty() &&
+                                   [] { static const bool on = [] { const char* v = std::getenv("STRATA_PF_TIER_PART"); return v == nullptr || v[0] != '0'; }(); return on; }()) {
+                            // Wave 3C (0-ULP bit-exact): on spilled staged chunks (< stream_all_min), partition `order`
+                            // by readiness tier (Tier 0 VRAM resident -> Tier 1 pinned host RAM -> Tier 2 unpinned/file),
+                            // preserving ascending expert ID order within each tier. All VRAM-resident experts execute
+                            // immediately while `m.copy` double-buffers Tier 1/2 experts in parallel (zero copy stall).
+                            bool has_res = false, has_miss = false;
+                            for (int32_t e : order) {
+                                if (layer_res[(size_t) e] >= 0) has_res = true;
+                                else has_miss = true;
+                                if (has_res && has_miss) break;
+                            }
+                            if (has_res && has_miss) {
+                                std::vector<char> layer_pin((size_t) m.g->n_expert, 0);
+                                for (int32_t e : order)
+                                    if (layer_res[(size_t) e] < 0)
+                                        layer_pin[(size_t) e] = m.src->pinned(l, e) ? 1 : 0;
+                                std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+                                    const int ta = detail::mmq_expert_tier(a, layer_res, layer_pin.data());
+                                    const int tb = detail::mmq_expert_tier(b, layer_res, layer_pin.data());
+                                    return ta != tb ? ta < tb : a < b;
+                                });
+                                for (size_t e = 0; e + 1 < m.off.size(); ++e)
+                                    if (m.cnt[e] == 0) m.off[e] = 0;
+                                int32_t cursor = 0;
+                                for (int32_t e : order) {
+                                    m.off[(size_t) e] = cursor;
+                                    cursor += m.cnt[(size_t) e];
+                                }
+                                if (!m.off.empty() && (int64_t) cursor == T * K) m.off.back() = cursor;
+                                std::vector<int32_t> fill(m.off.begin(), m.off.end() - 1);
+                                for (int64_t i = 0; i < T * K; ++i) {
+                                    const int32_t e = ids_h[(size_t) i];
+                                    const int32_t p = fill[(size_t) e]++;
+                                    slot_h[(size_t) i] = p;
+                                    src_h[(size_t) p] = (int32_t) (i / K);
+                                }
+                            }
                         }
                         if (grp_mapped) {
                             copy_i32(m.slot_dev, m.grp_dev + m.grp_tk, T * K, m.cs);
@@ -7714,6 +7786,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const bool pinned = m.src->pinned(l, e);   // pinned: never transient
                             const uint8_t* b = pinned ? m.src->blob_stable(l, e) : nullptr;
                             if (pinned && !b) { err = "prefill: expert source has no blob"; return false; }
+                            m.pp_tracker.note_stg_slot(sl);
                             if (pinned) {
                                 // DMA straight from the page-locked arena: the copy stream only waits for the slot
                                 if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
@@ -9273,6 +9346,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     Impl& m = *impl_;
     const core::OnDevice on_device(m.device);
     const core::ModelGeometry& g = *m.g;
+    if (m.borrowed) m.pp_tracker.note_workspace_active();
     // the session of segment i on THIS stage: the segment's own (stage depth `depth`), else this stage's main session
     auto ss_of = [&](size_t i) -> core::SessionState* {
         const Seg& sg = segs[i];
@@ -9485,8 +9559,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         for (int32_t e = 0; e < NEr; ++e)
             if (cnt[(size_t) e] > 0) uniq.push_back(e);
         auto resident = [&](int32_t e) { return m.host_res && m.cache && m.host_res[(size_t) l * NEr + e] >= 0; };
+        const int32_t* layer_res = m.host_res && m.cache ? m.host_res + (size_t) l * NEr : nullptr;
         if (!fp16_l && !fz_l && detail::mmq_tier_sort_requested()) {
-            const int32_t* layer_res = m.host_res && m.cache ? m.host_res + (size_t) l * NEr : nullptr;
             std::vector<char> layer_pin;
             if (m.src != nullptr) {
                 layer_pin.assign((size_t) NEr, 0);
@@ -9495,6 +9569,33 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         layer_pin[(size_t) e] = m.src->pinned(l, e) ? 1 : 0;
             }
             detail::mmq_lm_sort_uniq(cnt, off, uniq, layer_res, layer_pin.empty() ? nullptr : layer_pin.data(), pf_on);
+        } else if (layer_res != nullptr && m.src != nullptr && !uniq.empty() &&
+                   [] { static const bool on = [] { const char* v = std::getenv("STRATA_PF_TIER_PART"); return v == nullptr || v[0] != '0'; }(); return on; }()) {
+            bool has_res = false, has_miss = false;
+            for (int32_t e : uniq) {
+                if (layer_res[(size_t) e] >= 0) has_res = true;
+                else has_miss = true;
+                if (has_res && has_miss) break;
+            }
+            if (has_res && has_miss) {
+                std::vector<char> layer_pin((size_t) NEr, 0);
+                for (int32_t e : uniq)
+                    if (layer_res[(size_t) e] < 0)
+                        layer_pin[(size_t) e] = m.src->pinned(l, e) ? 1 : 0;
+                std::stable_sort(uniq.begin(), uniq.end(), [&](int32_t a, int32_t b) {
+                    const int ta = detail::mmq_expert_tier(a, layer_res, layer_pin.data());
+                    const int tb = detail::mmq_expert_tier(b, layer_res, layer_pin.data());
+                    return ta != tb ? ta < tb : a < b;
+                });
+                for (size_t e = 0; e + 1 < off.size(); ++e)
+                    if (cnt[e] == 0) off[e] = 0;
+                int32_t cursor = 0;
+                for (int32_t e : uniq) {
+                    off[(size_t) e] = cursor;
+                    cursor += cnt[(size_t) e];
+                }
+                if (!off.empty()) off.back() = cursor;
+            }
         }
         // the stager was started with every streamed expert of the layer when its attention halves began (the
         // prefetch); an expert the routing skipped is never waited for (a later job's issue covers its buffer)
@@ -9644,6 +9745,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             const bool pinned = m.src->pinned(l, e);
             const uint8_t* b = pinned ? m.src->blob_stable(l, e) : nullptr;
             if (pinned && !b) { err = "prefill (layer-major): expert source has no blob"; return false; }
+            m.pp_tracker.note_stg_slot(sl);
             if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
             if (pinned) {
                 cudaMemcpyAsync(m.stage_dev[sl], b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy);

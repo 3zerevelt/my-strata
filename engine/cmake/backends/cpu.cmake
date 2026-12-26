@@ -51,6 +51,18 @@ if(STRATA_BUILD_TESTS)
   add_executable(repeated_edit_test src/spec/repeated_edit_test.cpp)
   target_include_directories(repeated_edit_test PRIVATE include)
   add_test(NAME repeated_edit_test COMMAND repeated_edit_test)
+
+  add_executable(pp_pool_tracker_test src/prefill/pp_pool_tracker_test.cpp)
+  target_include_directories(pp_pool_tracker_test PRIVATE include)
+  add_test(NAME pp_pool_tracker_test COMMAND pp_pool_tracker_test)
+
+  add_executable(async_promo_test src/core/async_promo_test.cpp)
+  target_include_directories(async_promo_test PRIVATE include)
+  add_test(NAME async_promo_test COMMAND async_promo_test)
+
+  add_executable(cpu_moe_pool_test src/core/cpu_moe_pool.cpp src/core/cpu_moe_pool_test.cpp)
+  target_include_directories(cpu_moe_pool_test PRIVATE include)
+  add_test(NAME cpu_moe_pool_test COMMAND cpu_moe_pool_test)
   add_executable(controller_test src/spec/controller_test.cpp)
   target_link_libraries(controller_test PRIVATE strata_spec)
   add_test(NAME controller_test COMMAND controller_test)

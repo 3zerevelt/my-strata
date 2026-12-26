@@ -304,8 +304,14 @@ def run_bench(args: argparse.Namespace) -> None:
             wcmd.append("--vision")
         if args.vram_reserve is not None:
             wcmd += ["--vram-reserve", str(args.vram_reserve)]
+        if args.kv_resident is not None:
+            wcmd += ["--kv-resident", str(args.kv_resident)]
         if args.ram_budget is not None:
             wcmd += ["--ram-budget", str(args.ram_budget)]
+        if args.pcie_frac is not None:
+            wcmd += ["--pcie-frac", str(args.pcie_frac)]
+        if args.cpu_experts is not None:
+            wcmd += ["--cpu-experts", str(args.cpu_experts)]
         if args.mmap:
             wcmd.append("--mmap")
         if args.drafter:
@@ -547,7 +553,10 @@ def main() -> None:
     sp.add_argument("--context", type=int, default=None)
     sp.add_argument("--vision", action="store_true")
     sp.add_argument("--vram-reserve", type=int, default=None)
+    sp.add_argument("--kv-resident", type=int, default=None)
     sp.add_argument("--ram-budget", type=float, default=None)
+    sp.add_argument("--pcie-frac", default=None)
+    sp.add_argument("--cpu-experts", default=None)
     sp.add_argument("--mmap", action="store_true")
     sp.add_argument("--drafter", choices=["dflash2", "mtp", "off"], default=None)
     sp.add_argument("--draft-model", default=None)

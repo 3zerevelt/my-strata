@@ -20,6 +20,8 @@
 #include "strata/platform/numa_balancing.hpp"
 #include "strata/core/win_hip_risky.hpp"
 #include "strata/platform/io_priority.hpp"
+#include "strata/core/async_promo.hpp"
+#include "strata/core/cpu_moe_pool.hpp"
 #include "strata/core/adapt_async_default.hpp"
 #include "strata/core/arch_defaults.hpp"
 #include "strata/core/prompt_checkpoint_grid.hpp"
@@ -1068,8 +1070,9 @@ struct Options {
     /// Plan v0.3 P6: the share (0..1) of each layer's distinct missed experts the GPU reads over PCIe from the
     /// pinned arena while the CPU computes the rest (verify windows).
     double pcie_frac = -1.0;   ///< < 0: the model's default (0.2 direct for the Q2_0 pack, 0.55 DMA for native packs)
-    bool pcie_frac_auto = false;     ///< single-GPU serve (CUDA + HIP/gfx1100), no --pcie-frac: the share is refined in the first decode windows (PcieAuto)
-    double pcie_probe_gbps = 0.0;    ///< the start-up probe's reading (for PcieAuto)
+    bool pcie_frac_auto = false;     ///< universal dynamic CPU-miss vs PCIe-DMA share calibration (CpuMoeMissPool)
+    double pcie_probe_gbps = 0.0;    ///< the start-up probe's reading (for CpuMoeMissPool)
+    std::string cpu_experts;         ///< --cpu-experts auto|0|N (overrides STRATA_CPU_EXPERTS)
     std::string pcie_mode = "auto";   ///< auto | dma | kernel | direct
     /// Plan v0.3 P6: every `adapt_every` rounds, swap up to `adapt_swaps` of the most-routed missing experts into
     /// the VRAM tier in place of the least-routed resident ones (decayed counts).  0 = static residency.
@@ -4282,6 +4285,7 @@ int main(int argc, char** argv) {
         else if (a == "--mtp") o.mtp = next("--mtp");
         else if (a == "--mtp-window") o.mtp_window = std::atoll(next("--mtp-window"));
         else if (a == "--pcie-frac") o.pcie_frac = std::atof(next("--pcie-frac"));
+        else if (a == "--cpu-experts") o.cpu_experts = next("--cpu-experts");
         else if (a == "--deterministic") { /* read in main(): g_deterministic */ }
         else if (a == "--adapt-every") { o.adapt_every = std::atoi(next("--adapt-every")); o.adapt_every_given = true; }
         else if (a == "--adapt-decay") { o.adapt_decay = strata::program::adapt_decay_checked(std::atof(next("--adapt-decay"))); o.adapt_decay_given = true; }   // #1284: outside 0..1 -> 0.7, said
@@ -4595,6 +4599,8 @@ int main(int argc, char** argv) {
         rdna23_user_env.gdn_chunked = has("STRATA_GDN_CHUNKED");
     }
     (void) rdna23_user_env;
+    const bool user_device_hits_env = std::getenv("STRATA_VERIFY_DEVICE_HITS") != nullptr;
+    bool auto_device_hits_env = false;
 #if defined(STRATA_USE_HIP)
     {   // gfx1151 (Strix Halo): the switches that are exact there are on by default (strata/core/arch_defaults.hpp); before
         // any engine code reads its switches (they are read at first use), and the user's own settings are kept
@@ -4628,7 +4634,10 @@ int main(int argc, char** argv) {
                 strata::core::apply_gdn_chunked_default(true, all_gfx12);
 #endif
             }
-            strata::core::apply_arch_defaults(ad.gcnArchName, all_igpu, o.batch, kMmqBuilt);
+            const auto applied_arch = strata::core::apply_arch_defaults(ad.gcnArchName, all_igpu, o.batch, kMmqBuilt);
+            for (const auto& k : applied_arch) {
+                if (k == "STRATA_VERIFY_DEVICE_HITS") { auto_device_hits_env = true; break; }
+            }
 #if defined(_WIN32)
             const bool win_host = true;
 #else
@@ -6097,7 +6106,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: PCIe probe failed -> pcie_frac default %.2f\n", base);
         }
         const char* dh_env = std::getenv("STRATA_VERIFY_DEVICE_HITS");
-        if (dh_env != nullptr && std::atoi(dh_env) != 0 && !pf_old && native_pack && o.layer_split.empty() &&
+        if (user_device_hits_env && dh_env != nullptr && std::atoi(dh_env) != 0 && !pf_old && native_pack && o.layer_split.empty() &&
             o.batch <= 0 && o.peer_device < 0) {
             o.pcie_frac = 0.0;
             o.pcie_frac_auto = false;
@@ -9839,6 +9848,17 @@ int main(int argc, char** argv) {
         }
     }
 #endif
+    const strata::core::CpuExpertsConfig cpu_exp_cfg = strata::core::parse_cpu_experts_env(
+        !o.cpu_experts.empty() ? o.cpu_experts.c_str() : std::getenv("STRATA_CPU_EXPERTS"));
+    if (cpu_exp_cfg.mode == strata::core::CpuExpertsMode::Fixed && cpu_exp_cfg.forced_threads > 0 && o.pool_workers <= 0) {
+        o.pool_workers = cpu_exp_cfg.forced_threads;
+    } else if (cpu_exp_cfg.mode == strata::core::CpuExpertsMode::Auto && o.pool_workers <= 0 &&
+               strata::kernels::cpu::pool_cores_setting().empty() &&
+               !o.pool_measure && !strata::kernels::cpu::active_numa_split().on) {
+        const auto topo_pre = strata::kernels::cpu::detect_cpu_topology(true, o.pool_affinity);
+        const int cap_w = strata::core::default_auto_cpu_miss_workers((int) topo_pre.worker_cores.size());
+        if (cap_w > 0) o.pool_workers = cap_w;
+    }
     if (o.pool_measure)
         o.pool_affinity = measure_pool_affinity(srcp, o.pool_workers, !o.no_host_worker, o.pool_tasks);
     strata::kernels::cpu::ExpertPool pool(o.pool_workers, /*pin=*/true, /*host_works=*/!o.no_host_worker,
@@ -15960,27 +15980,60 @@ int main(int argc, char** argv) {
         // (measured: 31-35 GB/s at 6-8 workers, 47-52 at 12, 55-60 at 16-30, 73-75 at 32) and the share is the refinement's own formula, link / (link +
         // 1.85 R) rounded to 0.05 and clamped 0.10..0.60, so a weak CPU starts HIGH (4 workers 0.50, 2 workers 0.60).  The converged share is unchanged.
         // STRATA_PCIE_START=old keeps the link-only start.  First answer on an RTX PRO 5000 mimic (32 workers): +4..+12%; 8 workers and the R9700: +-1%.
-        if (o.pcie_frac_auto && o.pcie_probe_gbps > 0.0) {
-            const char* ps = std::getenv("STRATA_PCIE_START");
-#if defined(STRATA_USE_HIP)
-            // HIP: the new start is opt-in (STRATA_PCIE_START=new).  On the R9700 it measured +-1% by the note above, and it flips near-tie tokens in the first
-            // ~50 windows after a start (INT3/G2, p620, commit 06ebf2e4d: v0.2.9 vs the merged build with the other new defaults off 21/45 identical answers,
-            // 45/45 with STRATA_PCIE_START=old), so AMD keeps v0.2.9's start share.  CUDA keeps the new start by default (STRATA_PCIE_START=old restores).
-            const bool new_start = ps != nullptr && std::strcmp(ps, "new") == 0;
-#else
-            const bool new_start = ps == nullptr || std::strcmp(ps, "old") != 0;
-#endif
-            if (new_start) {
-                const double r = std::min(65.0, 4.0 * (double) pool.workers());
-                const double f0 = std::min(pcie_share_max(), std::max(0.10, std::round(o.pcie_probe_gbps / (o.pcie_probe_gbps + pcie_pool_k(r) * r) * 20.0) / 20.0));
-                std::fprintf(stderr, "strata serve: PCIe share: start %.2f from %d pool workers (assumed %.0f GB/s of expert bytes) and the %.1f GB/s link (was %.2f)\n",
-                             f0, pool.workers(), r, o.pcie_probe_gbps, o.pcie_frac);
-                o.pcie_frac = f0;
-            }
-        }
-        drive.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
         const bool all_experts_resident = !host_res.empty() &&
             std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; });
+        const int64_t moe_total_pairs = g.n_layers * g.n_expert;
+        int64_t moe_live_slots = xcache.slots();
+        for (const auto& stp : stages) moe_live_slots += stp->cache.slots();
+        const double moe_pool_frac = (moe_total_pairs > 0)
+            ? std::min(1.0, (double) moe_live_slots / (double) moe_total_pairs) : 1.0;
+        const char* pfd_serve = std::getenv("STRATA_PCIE_FRAC_DEFAULT");
+        const bool pfd_old_serve = pfd_serve != nullptr && std::strcmp(pfd_serve, "old") == 0;
+        const bool k_rule_serve = strata::pcie_k_rule_default(
+            spill_discrete_gpu(), strata::qwen_defaults_026(), std::getenv("STRATA_PCIE_K_RULE"));
+        strata::core::CpuMoeActivationInput moe_in;
+        moe_in.cfg                = cpu_exp_cfg;
+        moe_in.pool_frac          = all_experts_resident ? 1.0 : moe_pool_frac;
+        moe_in.link_gbs           = o.pcie_probe_gbps;
+        moe_in.cpu_workers        = pool.workers() + (pool.host_works() ? 1 : 0);
+        moe_in.batch_slots        = o.batch;
+        moe_in.staging_cap        = drive.d.plan ? (int) drive.d.plan->staging_cap : 16;
+        moe_in.discrete_gpu       = spill_discrete_gpu();
+        moe_in.defaults_026       = strata::qwen_defaults_026();
+        moe_in.pcie_explicit      = pcie_given;
+        moe_in.explicit_pcie_frac = o.pcie_frac;
+        moe_in.deterministic      = g_deterministic;
+        moe_in.pcie_capable       = srcp != nullptr && (g.n_layers <= 0 || srcp->pcie_layer(0));
+        moe_in.user_device_hits   = user_device_hits_env && (std::getenv("STRATA_VERIFY_DEVICE_HITS") != nullptr &&
+                                    std::atoi(std::getenv("STRATA_VERIFY_DEVICE_HITS")) != 0);
+        moe_in.auto_device_hits   = auto_device_hits_env;
+        moe_in.pcie_frac_old      = pfd_old_serve;
+        moe_in.k_rule_on          = k_rule_serve;
+#if defined(STRATA_USE_HIP)
+        moe_in.hip_build          = true;
+#endif
+        moe_in.fallback_pcie_frac = o.pcie_frac;
+        moe_in.thr.share_ceiling  = pcie_share_max();
+        const strata::core::CpuMoeActivationPlan moe_plan = strata::core::plan_cpu_moe_activation(moe_in);
+        if (moe_plan.dormant) {
+            if (!pcie_given) {
+                o.pcie_frac = 0.0;
+                o.pcie_frac_auto = false;
+            }
+            std::fprintf(stderr, "strata serve: CpuMoeMissPool: dormant (pool_frac=%.1f%%, 0 CPU-miss threads launched, 0 overhead)\n",
+                         100.0 * moe_in.pool_frac);
+        } else {
+            if (!pcie_given && o.peer_device < 0 && (n_stages == 1 || pcie_auto_split_ok())) {
+                const char* ps = std::getenv("STRATA_PCIE_START");
+                const bool keep_old_start = (ps != nullptr && std::strcmp(ps, "old") == 0);
+                if (!keep_old_start) o.pcie_frac = moe_plan.initial_pcie_frac;
+                o.pcie_frac_auto = moe_plan.self_calibrate;
+            }
+            std::fprintf(stderr, "strata serve: CpuMoeMissPool: %s (pool_frac=%.1f%%, link=%.1f GB/s, workers=%d, batch=%d, pcie_frac=%.2f, calib=%s; %s)\n",
+                         moe_plan.cpu_miss_enabled ? "active" : "gpu-dma", 100.0 * moe_in.pool_frac, o.pcie_probe_gbps,
+                         moe_in.cpu_workers, o.batch, o.pcie_frac, o.pcie_frac_auto ? "on" : "off", moe_plan.reason);
+        }
+        drive.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
         // STRATA_ROUTE_TAIL_SKIP: OFF BY DEFAULT on every backend (owner decision 2026-11-19, engine 0.1.63; 0.1.42 to 0.1.62 set rank 7 here on CUDA and on
         // HIP gfx1200/gfx1201 where it applied, and users reported lower quality).  A missed expert that every token of a verify window routes at the rank or
         // lower is neither copied nor computed; STRATA_ROUTE_TAIL_SKIP=7 turns it on (KL 0.0126 against exact routing, decode x1.24 to x1.29 on UD-Q4_K_XL, RTX
@@ -16050,29 +16103,42 @@ int main(int argc, char** argv) {
         }
         if (o.adapt_every > 0 && o.adapt_swaps > 0 && !all_experts_resident && live_gpu_slots > 0)
             drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
-        PcieAuto pcie_auto;
-        if (o.pcie_frac_auto && !all_experts_resident && o.batch == 0 && o.peer_device < 0 && (n_stages == 1 || pcie_auto_split_ok())) {
+        strata::core::CpuMoeMissPool cpu_moe_pool;
+        struct PcieAutoAdapter {
+            strata::core::CpuMoeMissPool* impl = nullptr;
+            bool on = false;
+            double link_gbps = 0.0;
+            void sync() { on = impl != nullptr && impl->calibrating(); link_gbps = impl ? impl->link_gbs() : 0.0; }
+            void mark(double ms_run, int64_t jobs) { if (impl) impl->mark(ms_run, jobs); }
+        } pcie_auto{&cpu_moe_pool, false, o.pcie_probe_gbps};
+        if (o.pcie_frac_auto && !all_experts_resident && o.peer_device < 0 && (n_stages == 1 || pcie_auto_split_ok())) {
             const auto& pl = strata::kernels::cpu::expert_layout();
             double sum = 0.0;
             for (int64_t l = 0; l < g.n_layers; ++l) sum += (double) pl.blob_bytes(l);
-            pcie_auto.on = true;
-            pcie_auto.link_gbps = o.pcie_probe_gbps;
-            pcie_auto.blob_bytes = g.n_layers > 0 ? sum / (double) g.n_layers : 0.0;
+            const double avg_blob = g.n_layers > 0 ? sum / (double) g.n_layers : 0.0;
+            strata::core::CpuMoePolicyThresholds thr{};
+            thr.share_ceiling = pcie_share_max();
+            cpu_moe_pool.configure(
+                moe_plan, o.pcie_probe_gbps, avg_blob, o.batch,
+                drive.d.plan ? (int) drive.d.plan->staging_cap : 16,
+                spill_discrete_gpu(), strata::qwen_defaults_026(), k_rule_serve,
+                cpu_exp_cfg.mode == strata::core::CpuExpertsMode::Fixed, thr);
+            pcie_auto.sync();
         }
-        // PcieAuto after a decode window (the serial loop, and 0.1.44 the pipelined one at every verdict): the share, refined from
-        // the CPU pool's speed.  A layer split: every later stage takes the share its own probed link gives against the same pool
-        // rate, on both parities' routing (the pipelined loop's second verifier).
-        auto pcie_auto_step = [&](double& req_pcie_frac) {
+        // Universal online self-calibration after each decode or batch window (C1, DFlash2/MTP verify, and C2..C32 batch).
+        auto pcie_auto_step = [&](double& req_pcie_frac, int active_rows = 1) {
             if (!pcie_auto.on) return;
             double tc_us = 0.0, rate = 0.0;
+            bool dma_won = false;
             const double nf = req_pcie_frac == o.pcie_frac
-                                  ? pcie_auto.window(drive.d.ms_run, drive.d.multi_misses, o.pcie_frac, &tc_us, &rate)
-                                  : (pcie_auto.mark(drive.d.ms_run, drive.d.multi_misses), -1.0);
+                                  ? cpu_moe_pool.on_window(drive.d.ms_run, drive.d.multi_misses, o.pcie_frac, &tc_us, &rate, &dma_won, active_rows)
+                                  : (cpu_moe_pool.mark(drive.d.ms_run, drive.d.multi_misses), -1.0);
+            pcie_auto.sync();
             if (nf < 0.0) return;
-            std::fprintf(stderr, "strata serve: PCIe share: the CPU pool takes %.0f us per missed expert (%.1f GB/s of expert bytes), "
-                                 "the link %.1f GB/s -> pcie_frac %.2f (was %.2f; --pcie-frac N fixes it, "
-                                 "STRATA_PCIE_FRAC_DEFAULT=old keeps the start-up rule)\n",
-                         tc_us, rate, pcie_auto.link_gbps, nf, o.pcie_frac);
+            std::fprintf(stderr, "strata serve: CpuMoeMissPool: CPU pool takes %.0f us/expert (%.1f GB/s), "
+                                 "link %.1f GB/s (rows=%d) -> pcie_frac %.2f (was %.2f%s)\n",
+                         tc_us, rate, pcie_auto.link_gbps, active_rows, nf, o.pcie_frac,
+                         dma_won ? "; fast PCIe DMA won" : "; --pcie-frac N or STRATA_CPU_EXPERTS=0|N overrides");
             o.pcie_frac = nf;
             req_pcie_frac = nf;
             const auto num_of = [](double f) { return std::max(0, std::min(256, (int) (f * 256.0 + 0.5))); };
@@ -16086,17 +16152,14 @@ int main(int argc, char** argv) {
                                    pcie_pool_k(rate) * rate) * 20.0) / 20.0));
                 split_drive.pcie_num[st] = num_of(gs.pcie_frac);
                 split_drive_b.pcie_num[st] = split_drive.pcie_num[st];
-                std::fprintf(stderr, "strata serve: PCIe share: stage %d (link %.1f GB/s) -> pcie_frac %.2f\n", st + 1,
+                std::fprintf(stderr, "strata serve: CpuMoeMissPool: stage %d (link %.1f GB/s) -> pcie_frac %.2f\n", st + 1,
                              gs.link_gbps, gs.pcie_frac);
             }
         };
-        // --draft-costs (repeatable output): PcieAuto's value comes from measured pool time, and a start that settles one reading later decodes
-        // its windows in between with another share (one more or one fewer missed expert of a layer computed on the GPU instead of the CPU,
-        // which round differently: on an RTX A6000 2 of 18 starts gave other tokens, 0 of 12 with the share fixed).  So the settled share is
-        // stored with the table and a later start runs with it fixed.  One GPU only (a layer split keeps PcieAuto's per-stage refinement).
         const bool dc_pcie_ok = pcie_auto.on && n_stages == 1;
         auto fix_pcie_share = [&](double f) {
-            pcie_auto.on = false;
+            cpu_moe_pool.force_share(f);
+            pcie_auto.sync();
             o.pcie_frac = f;
             drive.d.pcie_num = std::max(0, std::min(256, (int) (f * 256.0 + 0.5)));
             split_drive.pcie_num[0] = drive.d.pcie_num;
@@ -16214,6 +16277,15 @@ int main(int argc, char** argv) {
         std::vector<void*> pin_live;   // the swaps' locked arena pages (pin_blob), unlocked once they have landed
         cudaEvent_t adapt_ev = nullptr;
         cudaEventCreateWithFlags(&adapt_ev, cudaEventDisableTiming);
+        cudaEvent_t ev_adapt_fence = nullptr;
+        cudaEventCreateWithFlags(&ev_adapt_fence, cudaEventDisableTiming);
+        struct AdaptFenceFree {
+            cudaEvent_t ev = nullptr;
+            ~AdaptFenceFree() { if (ev != nullptr) cudaEventDestroy(ev); }
+        } adapt_fence_free{ev_adapt_fence};
+        strata::core::async_promo::CooldownTracker promo_cd;
+        promo_cd.resize((size_t) std::max<int64_t>(0, xcache.full_slots()));
+        int adapt_active_slots = 1;
         // 0.1.43 STRATA_ADAPT_OVERLAP=1 (adapt_overlap above): the single-GPU, plain-RAM-arena decode loop only
         strata::core::AdaptGate agate;
         bool aflipped = false;   // the pending swaps are in the tables and their copies may still be landing
@@ -16352,7 +16424,30 @@ int main(int argc, char** argv) {
         // STRATA_ADAPT_CHECKRES=1 reads the tables back at each launch and compares them with the host's.
         const bool piped_groups = o.batch > 0 && o.batch_groups > 1 && !stages.empty();
         const bool serial_windows = !pipe && !piped_groups;
-        const bool tier_lags = !drive.d.usage.empty() && (adapt_nowait() || adapt_lag() > 1);
+        bool has_pinned_source = false;
+        if (srcp != nullptr) {
+            for (int64_t l = 0; l < g.n_layers && !has_pinned_source; ++l)
+                for (int64_t e = 0; e < g.n_expert; ++e)
+                    if (srcp->pinned(l, e)) { has_pinned_source = true; break; }
+        }
+        const char* rep_env = std::getenv("STRATA_REPEATABLE");
+        const bool rep_on = rep_env != nullptr && std::atoi(rep_env) != 0;
+        const bool adapt_zero_stall = strata::core::async_promo::zero_stall_eligible(
+            !drive.d.usage.empty() && o.adapt_every > 0 && o.adapt_swaps > 0,
+            false,
+            rep_on,
+            o.adapt_async,
+            aov,
+            has_pinned_source,
+            !serial_windows || multi_gpu || remote_opt != nullptr,
+            std::getenv("STRATA_ADAPT_ZERO_STALL"));
+        const bool prompt_warm_on =
+            !drive.d.usage.empty() && o.adapt_every > 0 && o.adapt_swaps > 0 &&
+            strata::core::async_promo::prompt_warm_env_on(std::getenv("STRATA_ADAPT_PROMPT_WARM"));
+        const bool tier_lags = !drive.d.usage.empty() && (adapt_nowait() || adapt_lag() > 1 || adapt_zero_stall);
+        if (!drive.d.usage.empty())
+            std::fprintf(stderr, "strata serve: async_promo: zero_stall=%d prompt_warm=%d\n",
+                         (int) adapt_zero_stall, (int) prompt_warm_on);
         drive.d.evict_sync = serial_windows && tier_lags && (adapt_evict_sync() || drive.d.fetch_admit > 0);
         if (piped_groups && tier_lags && adapt_evict_sync()) {
             ver.set_always_publish(true);
@@ -16453,6 +16548,19 @@ int main(int argc, char** argv) {
         auto adapt = [&](const std::vector<float>& usage_snap) -> bool {
             if (!pending.empty()) return true;   // the previous swaps are still in flight
             if (remote_opt && !remote_opt->adapt(usage_snap, host_res, pending, o.adapt_swaps, *srcp)) return false;
+            const bool zs_on = adapt_zero_stall;
+            if (zs_on) {
+                promo_cd.resize((size_t) std::max<int64_t>(0, xcache.full_slots()));
+                promo_cd.advance_round();
+            }
+            const double cache_cov = (g.n_layers > 0 && g.n_expert > 0)
+                ? (double) xcache.slots() / (double) (g.n_layers * g.n_expert) : 0.5;
+            const int swap_cap = zs_on
+                ? strata::core::async_promo::smooth_swap_budget(o.adapt_swaps, adapt_active_slots, cache_cov)
+                : o.adapt_swaps;
+            const int cd_rounds = adapt_active_slots >= 4 ? 2 : 1;
+            const float admit_margin = adapt_active_slots >= 4 ? 1.15f : 1.0f;
+            if (swap_cap <= 0) return true;
             struct Swap { float gain; int32_t layer, in, out; };
             std::vector<Swap> swaps;
             std::vector<std::pair<float, int32_t>> cand, vict;
@@ -16467,7 +16575,7 @@ int main(int argc, char** argv) {
                 const int32_t* r = host_res.data() + l * g.n_expert;
                 for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                     if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e))) cand.emplace_back(u[e], e); }
-                    else if (pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) vict.emplace_back(u[e], e);
+                    else if ((pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) && !(zs_on && promo_cd.protected_slot(r[e], cd_rounds))) vict.emplace_back(u[e], e);
                 }
                 if (cand.empty() || vict.empty()) continue;
                 std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
@@ -16475,12 +16583,19 @@ int main(int argc, char** argv) {
                 std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
                                   [](auto& a, auto& b) { return a.first < b.first; });
                 for (size_t i = 0; i < nc; ++i) {
-                    if (cand[i].first < vict[i].first + o.adapt_min_gain) break;
+                    const bool ok_swap = zs_on
+                        ? strata::core::async_promo::beats_victim(cand[i].first, 1u, vict[i].first, 1u, o.adapt_min_gain, admit_margin)
+                        : (cand[i].first >= vict[i].first + o.adapt_min_gain);
+                    if (!ok_swap) break;
                     swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
                 }
             }
             std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
-            if ((int) swaps.size() > o.adapt_swaps) swaps.resize((size_t) o.adapt_swaps);
+            if ((int) swaps.size() > swap_cap) swaps.resize((size_t) swap_cap);
+            if (zs_on && !swaps.empty() && ev_adapt_fence != nullptr) {
+                (void) cudaEventRecord(ev_adapt_fence, ver.stream());
+                (void) cudaStreamWaitEvent(adapt_stream, ev_adapt_fence, 0);
+            }
             if (aov) {   // 0.1.43: the copies go in layer order and each layer's landing is told to the verify window
                 std::stable_sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.layer < b.layer; });
                 agate.landed.store(-1, std::memory_order_release);
@@ -16597,6 +16712,9 @@ int main(int argc, char** argv) {
                 return false;
             }
             if (!swaps.empty()) cudaEventRecord(adapt_ev, adapt_stream);
+            if (zs_on) {
+                for (const auto& pr : pending) promo_cd.mark_promoted(pr.second);
+            }
             // #2188: hand the copies and their landing signals to the GPU now.  WDDM batches a stream's work until a
             // driver call flushes it, and the verify window only spins on the pinned int (Linux submits at once: no-op)
             if (aov && agate.hland != nullptr && !swaps.empty()) (void) cudaStreamQuery(adapt_stream);
@@ -17170,12 +17288,25 @@ int main(int argc, char** argv) {
         // fading by 5% a decode window; the decode's own counts and the GPU tier are untouched
         if (ram_adapt2.on && ram_adapt2.prompt_w > 0.0f) {
             ram_adapt2.seed.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+        }
+        if ((ram_adapt2.on && ram_adapt2.prompt_w > 0.0f) || prompt_warm_on) {
             sp.on_routes = [&](int64_t l, const int32_t* ids, int64_t n) {
                 if (l < 0 || l >= g.n_layers || n <= 0) return;
-                const float per = ram_adapt2.prompt_w * 20.0f * (float) g.n_expert_used / (float) n;   // = w x 20 / tokens
-                float* sd = ram_adapt2.seed.data() + l * g.n_expert;
-                for (int64_t i = 0; i < n; ++i)
-                    if (ids[i] >= 0 && ids[i] < g.n_expert) sd[ids[i]] += per;
+                if (ram_adapt2.on && ram_adapt2.prompt_w > 0.0f && !ram_adapt2.seed.empty()) {
+                    const float per = ram_adapt2.prompt_w * 20.0f * (float) g.n_expert_used / (float) n;   // = w x 20 / tokens
+                    float* sd = ram_adapt2.seed.data() + l * g.n_expert;
+                    for (int64_t i = 0; i < n; ++i)
+                        if (ids[i] >= 0 && ids[i] < g.n_expert) sd[ids[i]] += per;
+                }
+                if (prompt_warm_on && !drive.d.usage.empty()) {
+                    std::vector<int32_t> cnt((size_t) g.n_expert, 0);
+                    for (int64_t i = 0; i < n; ++i)
+                        if (ids[i] >= 0 && ids[i] < g.n_expert) ++cnt[(size_t) ids[i]];
+                    const int64_t n_tok = std::max<int64_t>(1, n / std::max<int64_t>(1, g.n_expert_used));
+                    strata::core::async_promo::seed_usage_from_prefill(
+                        drive.d.usage.data() + l * g.n_expert, cnt.data(), (int32_t) g.n_expert,
+                        n_tok, (int32_t) g.n_expert_used);
+                }
             };
         }
         // STRATA_TRACE=1: one stderr line per step of a request (the log shows where a request stops)
@@ -18882,10 +19013,12 @@ int main(int argc, char** argv) {
                 }
                 ++bt_adapt_rounds;
                 bt_adapt_swaps += (int64_t) pending.size();
-                apply_pending(true);   // the copies land and the tables follow (the next window plans from them)
+                if (adapt_zero_stall && !ajob) apply_pending(false);
+                else apply_pending(true);   // the copies land and the tables follow (the next window plans from them)
                 bt_adapt_wait += msd(wa, Clock::now());
             }
             strata::core::progress().busy.store(was_busy);
+            pcie_auto_step(o.pcie_frac, S);   // Universal CpuMoeMissPool calibration under batched spill
             report_batch_window(S, A, !batch_on(), w0);
             pc.window(S, A);
             if (!batch_on() && bt_windows > 0) {
@@ -22150,11 +22283,26 @@ int main(int argc, char** argv) {
             // STRATA_REFILL_PARTS=1 (gfx1151's table): a lent slot of a GGUF read in place is refilled from the pieces in the mapping.
             // The default assembles the blob in a staging buffer first (a 4 MB copy on this thread), then copies that.
             static const bool refill_parts = [] { const char* v = std::getenv("STRATA_REFILL_PARTS"); return v != nullptr && std::atoi(v) != 0; }();
+            static const bool pp_skip_untouched = [] { const char* v = std::getenv("STRATA_PP_SKIP_UNTOUCHED"); return v == nullptr || v[0] != '0'; }();
+            static const bool pp_trace = [] { const char* v = std::getenv("STRATA_PP_TRACE"); return v != nullptr && v[0] != '0'; }();
             auto refill_issue = [&](PfPart& p, std::string& e) -> bool {
                 tr("refill start", (long long) p.lent.size());
                 const strata::core::OnDevice on(p.dev);
                 if (p.cache != nullptr && p.first_now >= 0 && !p.cache->scrub_loan_boundary(p.first_now, e)) return false;
+                const uint8_t* const base_ptr = (p.cache != nullptr && p.first_now >= 0) ? p.cache->device_slot(p.first_now) : nullptr;
+                int64_t n_restored = 0, n_skipped = 0;
                 for (const auto& [i, slot] : p.lent) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
+                    if (pp_skip_untouched && p.sp != nullptr && p.cache != nullptr && base_ptr != nullptr && slot >= p.first_now) {
+                        const uint8_t* sp_ptr = p.cache->device_slot(slot);
+                        const uint64_t rel_lo = (uint64_t) (sp_ptr - base_ptr);
+                        const uint64_t rel_hi = rel_lo + (uint64_t) p.cache->slot_capacity(slot);
+                        if (!p.sp->borrow_slot_touched(rel_lo, rel_hi)) {
+                            host_res[(size_t) i] = slot;
+                            ++n_skipped;
+                            continue;
+                        }
+                    }
+                    ++n_restored;
                     strata::core::BlobPart parts[3];
                     const int np = refill_parts && !refill_blocking() ? srcp->blob_parts(i / g.n_expert, i % g.n_expert, parts) : 0;
                     if (np > 0) {   // the GGUF read in place: the tensors' pieces go from the mapping to the slot, no assembled copy
@@ -22170,16 +22318,58 @@ int main(int argc, char** argv) {
                     if (!refill_blocking()) srcp->note_async_read(b, nullptr);   // #1237
                     host_res[(size_t) i] = slot;
                 }
+                if (trace || pp_trace) {
+                    std::fprintf(stderr, "strata trace: pp-pool refill restored %lld / %zu lent slots (skipped %lld untouched, stg_hi=%d)\n",
+                                 (long long) n_restored, p.lent.size(), (long long) n_skipped,
+                                 p.sp ? p.sp->pp_stg_used_hi() : -1);
+                    std::fflush(stderr);
+                }
                 return true;
             };
             auto refill_wait = [&](PfPart& p, std::string& e) -> bool {
                 const strata::core::OnDevice on(p.dev);
                 if (!p.cache->sync_queued(e)) return false;
+                static const bool verify_restore = [] {
+                    const char* v = std::getenv("STRATA_PP_VERIFY_RESTORE");
+                    return v != nullptr && std::atoi(v) != 0;
+                }();
+                if (verify_restore && p.cache != nullptr && !p.lent.empty()) {
+                    const auto& vlay = strata::kernels::cpu::expert_layout();
+                    int64_t bad = 0;
+                    std::vector<uint8_t> dev_buf, host_buf;
+                    for (const auto& [i, slot] : p.lent) {
+                        const int64_t ll = (int64_t) i / g.n_expert, ee = (int64_t) i % g.n_expert;
+                        const size_t nb = (size_t) vlay.blob_bytes(ll);
+                        dev_buf.resize(nb);
+                        host_buf.resize(nb);
+                        if (cudaMemcpy(dev_buf.data(), p.cache->device_slot(slot), nb, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                            e = "STRATA_PP_VERIFY_RESTORE: D2H copy failed";
+                            return false;
+                        }
+                        strata::core::BlobPart parts[3];
+                        const int np = srcp->blob_parts(ll, ee, parts);
+                        if (np > 0) {
+                            for (int pi = 0; pi < np; ++pi) std::memcpy(host_buf.data() + parts[pi].at, parts[pi].p, (size_t) parts[pi].n);
+                        } else if (const uint8_t* hb = srcp->blob_stable(ll, ee)) {
+                            std::memcpy(host_buf.data(), hb, nb);
+                        } else {
+                            continue;
+                        }
+                        if (std::memcmp(dev_buf.data(), host_buf.data(), nb) != 0) ++bad;
+                    }
+                    std::fprintf(stderr, "strata pp-pool verify: checked %zu lent slots -> %lld mismatches (stg_used_hi=%d)\n",
+                                 p.lent.size(), (long long) bad, p.sp ? p.sp->pp_stg_used_hi() : -1);
+                    if (bad > 0) {
+                        e = "STRATA_PP_VERIFY_RESTORE: " + std::to_string(bad) + " corrupted lent slots";
+                        return false;
+                    }
+                }
 #if defined(_WIN32)
                 // The copies have landed: the file pages touched by the loan need not stay in the working set.
                 for (const auto& [i, slot] : p.lent)
                     srcp->release(i / g.n_expert, i % g.n_expert);
 #endif
+                if (p.sp != nullptr) p.sp->reset_borrow_tracking();
                 p.lent.clear();
                 p.lent_chunk = 0;
                 return true;
@@ -22366,6 +22556,7 @@ int main(int argc, char** argv) {
                                              std::chrono::duration<double, std::milli>(Clock::now() - t_rl).count());
                         }
                     }
+                    if (p.sp != nullptr) p.sp->reset_borrow_tracking();
                     for (int64_t l = p.lb; l < p.le; ++l)              // THIS participant's layers only
                         for (int64_t ex = 0; ex < g.n_expert; ++ex) {
                             const size_t i = (size_t) (l * g.n_expert + ex);
@@ -23314,6 +23505,17 @@ int main(int argc, char** argv) {
             if (!refill(err)) {
                 std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
                 return 1;
+            }
+            // Wave 3C: kick off 1 non-blocking prompt-warmed async promotion batch on adapt_stream overlapped with Window 0
+            // so Turn 1 after a spilled prompt starts hot without blocking TTFT.
+            if (!cancelled && adapt_zero_stall && !ajob && prompt_warm_on &&
+                !drive.d.usage.empty() && pending.empty() && n >= 256) {
+                adapt_active_slots = o.batch > 1 ? std::max(1, (int) bs.size()) : 1;
+                const std::vector<float> warm_snap = drive.d.usage;
+                if (!adapt(warm_snap)) {
+                    std::printf("ERR prompt-warmed adaptive refill failed\n");
+                    return 1;
+                }
             }
             if (mtp_room_open && room_close("prompt done") != 0) return 1;
             if (head_restore() != 0) return 1;
@@ -24600,7 +24802,7 @@ int main(int argc, char** argv) {
                 const Clock::time_point taw0 = Clock::now();
                 const bool asw_skip = first_window || merged;   // the session's tier choice counts steady decode windows only
                 double asw_wait_ms = 0;
-                if (adapt_nowait()) apply_pending(false);
+                if (adapt_nowait() || (adapt_zero_stall && !ajob)) apply_pending(false);
                 else if (aov && (!pending.empty() || (peer.valid() && peer.has_pending())) && !aflipped) {
                     // 0.1.43 STRATA_ADAPT_OVERLAP: the tables take the swaps now, exactly where the wait would have ended;
                     // the copies still landing are waited for per layer inside the window (AdaptGate)

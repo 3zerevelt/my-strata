@@ -787,6 +787,37 @@ int selftest(const std::string& dir, uint32_t rb) {
         watchdog.join();
         CHECK(!reopened, "a table past the end of the file opened");
     }
+    // 8-way LRU retention: with cache_rows = 8 (1 set of 8 ways), filling ways 0..7, re-reading row 0
+    // (promoting it to MRU), and then streaming 7 cold rows 8..14 must evict 1..7 while keeping row 0 hot.
+    // Round-robin/FIFO would have evicted row 0 on row 8.
+    for (bool thr : {false, true}) {
+        ng::PleReader rd;
+        std::string err;
+        CHECK(rd.open(path, HEADER, N, 16, 8, err, thr, rb), "lru open: %s", err.c_str());
+        CHECK(rd.cache_capacity() == 8, "lru cache_capacity %llu, want 8", (unsigned long long) rd.cache_capacity());
+        for (uint32_t r = 0; r < 8; ++r) check_rows(rd, {r}, N, rb, "lru fill");
+        CHECK(rd.cache_size() == 8, "lru cache_size %llu, want 8", (unsigned long long) rd.cache_size());
+        const uint64_t hits_before_touch = rd.snapshot().cache_hits;
+        const uint64_t reads_before_touch = rd.snapshot().reads;
+        check_rows(rd, {0}, N, rb, "lru touch row 0");
+        CHECK(rd.snapshot().cache_hits == hits_before_touch + 1 && rd.snapshot().reads == reads_before_touch,
+              "lru touch row 0 missed (rb=%u, thr=%d)", rb, (int) thr);
+        for (uint32_t r = 8; r < 15; ++r) check_rows(rd, {r}, N, rb, "lru cold stream");
+        const uint64_t hits_after_stream = rd.snapshot().cache_hits;
+        const uint64_t reads_after_stream = rd.snapshot().reads;
+        check_rows(rd, {0}, N, rb, "lru retain hot row 0");
+        CHECK(rd.snapshot().cache_hits == hits_after_stream + 1 && rd.snapshot().reads == reads_after_stream,
+              "lru failed to retain hot row 0 after 7 cold misses (rb=%u, thr=%d)", rb, (int) thr);
+        // Row 1 was the true LRU victim and must now be evicted (miss -> new SSD read).
+        const uint64_t reads_before_victim = rd.snapshot().reads;
+        check_rows(rd, {1}, N, rb, "lru victim row 1");
+        CHECK(rd.snapshot().reads == reads_before_victim + 1,
+              "lru victim row 1 unexpectedly hit (rb=%u, thr=%d)", rb, (int) thr);
+        // Exercise the kStackMisses=512 zero-alloc stack path (96 rows = T6 * 16 PLE heads).
+        std::vector<uint32_t> batch96(96);
+        for (uint32_t i = 0; i < 96; ++i) batch96[i] = (i * 37) % N;
+        check_rows(rd, batch96, N, rb, "stack path batch96");
+    }
     std::filesystem::remove(path);
     std::printf("ple_reader selftest (row_bytes=%u): %s\n", rb, g_fail ? "FAILED" : "OK");
     return g_fail ? 1 : 0;

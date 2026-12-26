@@ -50,6 +50,8 @@ PROFILE_ALIASES = {
     "qwen4-4bit": "qwen4-ap-q4kxl",
     "qwen4-ap": "qwen4-ap-q4kxl",
     "ap-q4kxl": "qwen4-ap-q4kxl",
+    "qwen4-gyro": "qwen4-gyro-l-fast",
+    "qwen4-gyro-l": "qwen4-gyro-l-fast",
 }
 
 DESKTOP_VRAM_MAX_MIB = 4096
@@ -226,8 +228,11 @@ def build_runtime_config(
     spec_override: int | None,
     draft_conf_override: float | None,
     lookup_edit: bool | None = None,
-    vram_reserve_override: int | None,
-    ram_budget_override: float | None,
+    vram_reserve_override: int | None = None,
+    kv_resident_override: int | None = None,
+    ram_budget_override: float | None = None,
+    pcie_frac_override: str | None = None,
+    cpu_experts_override: str | None = None,
     use_mmap: bool,
     local_only: bool,
     port: int,
@@ -267,14 +272,16 @@ def build_runtime_config(
     if context <= 0:
         die(f"--context must be positive, got {context}")
     kv = str(mode_cfg.get("kv", "int8"))
-    kv_resident = int(mode_cfg.get("kv_resident", 20480))
+    kv_resident = kv_resident_override if kv_resident_override is not None else int(mode_cfg.get("kv_resident", 20480))
+    if kv_resident < 0:
+        die(f"--kv-resident must be >= 0, got {kv_resident}")
     vram_reserve = vram_reserve_override if vram_reserve_override is not None else int(mode_cfg["vram_reserve_mib"])
     if vram_reserve < 0:
         die(f"--vram-reserve must be >= 0, got {vram_reserve}")
     if not (1 <= port <= 65535):
         die(f"--port must be in 1..65535, got {port}")
     conv_cache = int(mode_cfg.get("conv_cache_mib", 1024 if mode == "desktop" else 1792))
-    pcie_frac = mode_cfg.get("pcie_frac")
+    pcie_frac = pcie_frac_override if pcie_frac_override is not None else mode_cfg.get("pcie_frac")
 
     args: list[str] = [
         "--pack", pack_dir,
@@ -317,8 +324,10 @@ def build_runtime_config(
         if budget_gib is not None:
             args += ["--resident-budget-gib", f"{budget_gib:g}"]
 
-    if pcie_frac is not None and not use_mmap:
+    if pcie_frac is not None and str(pcie_frac).strip().lower() != "auto" and not use_mmap:
         args += ["--pcie-frac", str(pcie_frac)]
+    if cpu_experts_override:
+        args += ["--cpu-experts", str(cpu_experts_override)]
 
     # Drafter
     draft_cfg = prof.get("drafter") or {}
@@ -409,6 +418,7 @@ def build_runtime_config(
         env["STRATA_EXACT_REF"] = "1"
     if profile_verify:
         env["STRATA_VERIFY_PROFILE"] = "1"
+        env["STRATA_DECODE_TIMING"] = "1"
     for item in ab_env:
         if "=" not in item:
             die(f"--ab-env expects KEY=VAL, got {item!r}")
@@ -533,7 +543,10 @@ def cmd_serve(args: argparse.Namespace, mode: str) -> None:
         draft_conf_override=args.draft_conf,
         lookup_edit=args.lookup_edit,
         vram_reserve_override=args.vram_reserve,
+        kv_resident_override=args.kv_resident,
         ram_budget_override=args.ram_budget,
+        pcie_frac_override=args.pcie_frac,
+        cpu_experts_override=args.cpu_experts,
         use_mmap=use_mmap,
         local_only=local_only,
         port=args.port,
@@ -782,7 +795,10 @@ def add_serve_flags(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--draft-conf", type=float, default=None, help="override draft confidence threshold")
     sp.add_argument("--lookup-edit", action=argparse.BooleanOptionalAction, default=None, help="override Qwen4 DFlash2 repeated-edit drafter (--lookup-edit)")
     sp.add_argument("--vram-reserve", type=int, default=None, help="override --vram-reserve-mib")
+    sp.add_argument("--kv-resident", type=int, default=None, help="override --kv-resident VRAM cells per QSA layer")
     sp.add_argument("--ram-budget", type=float, default=None, help="override --resident-budget-gib")
+    sp.add_argument("--pcie-frac", default=None, help="override --pcie-frac (float 0..1 or 'auto' for CpuMoeMissPool)")
+    sp.add_argument("--cpu-experts", default=None, help="override --cpu-experts (auto|0|N)")
     sp.add_argument("--mmap", action="store_true", help="force mmap-experts fallback")
     sp.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"HTTP port (default {DEFAULT_PORT})")
     sp.add_argument("--local", action="store_true", help="bind 127.0.0.1 without API key")

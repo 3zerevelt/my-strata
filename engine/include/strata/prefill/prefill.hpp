@@ -179,6 +179,12 @@ public:
     /// slots is written over by the lender's own bytes, and a prompt pass still reading them would take the DMA.
     bool idle(std::string& err);
 
+    /// pp-pool touched-byte tracking (`PpPoolTracker`): true if a lent ExpertCache slot spanning `[rel_lo, rel_hi)`
+    /// relative to the borrowed base may have been written during prefill and must be restored over PCIe.
+    bool borrow_slot_touched(uint64_t rel_lo, uint64_t rel_hi) const;
+    void reset_borrow_tracking();
+    int pp_stg_used_hi() const;
+
     /// Device bytes `init` needs for a chunk of `chunk` tokens (what a borrowed region must hold).  `src`: init gets an
     /// ExpertSource (carve picks the fused MoE layout only then).
     static uint64_t bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,

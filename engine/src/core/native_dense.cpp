@@ -223,10 +223,17 @@ struct Pending {
 bool NativeDense::served_names(const std::vector<std::string>& shards, bool include_ple_key,
                                std::set<std::string>& out, std::string& err) {
     try {
+        int64_t mtp_start = -1;
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
+            if (const auto* nm = gguf.get("qwen4exp.nextn_predict_layers"); nm && nm->u > 0) {
+                if (const auto* bc = gguf.get("qwen4exp.block_count"); bc && bc->u > nm->u)
+                    mtp_start = (int64_t) (bc->u - nm->u);
+            }
             for (const auto& tensor : gguf.tensors())
-                if (eligible(tensor, include_ple_key) && strata::kernels::native_mmvq_supported(tensor.type) &&
+                if ((mtp_start < 0 || tensor.name.rfind("blk.", 0) != 0 ||
+                     std::strtoll(tensor.name.c_str() + 4, nullptr, 10) < mtp_start) &&
+                    eligible(tensor, include_ple_key) && strata::kernels::native_mmvq_supported(tensor.type) &&
                     tensor.shape.size() == 2)
                     out.insert(tensor.name);
         }
@@ -253,9 +260,16 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
             const long l = std::strtol(name.c_str() + 4, nullptr, 10);
             return l >= lb && l < le;
         };
+        int64_t mtp_start = -1;
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
+            if (const auto* nm = gguf.get("qwen4exp.nextn_predict_layers"); nm && nm->u > 0) {
+                if (const auto* bc = gguf.get("qwen4exp.block_count"); bc && bc->u > nm->u)
+                    mtp_start = (int64_t) (bc->u - nm->u);
+            }
             for (const auto& tensor : gguf.tensors()) {
+                if (mtp_start >= 0 && tensor.name.rfind("blk.", 0) == 0 &&
+                    std::strtoll(tensor.name.c_str() + 4, nullptr, 10) >= mtp_start) continue;
                 // STRATA_HC_Q8: `load` copies the GGUF's Q8_0 hyper-connection rows of its layers (and the final mixer's)
                 // to the card, one cudaMalloc each, and the pack's bf16 rows get a Q8_0 copy below: priced as `load` makes them
                 if (hc_q8_env() && hc_q8_name(tensor.name) && tensor.shape.size() == 2) {
@@ -373,8 +387,13 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         uint64_t split_count = 0, split_tensors = 0;
         std::set<uint64_t> split_numbers;
         bool have_architecture = false;
+        int64_t mtp_start = -1;
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
+            if (const auto* nm = gguf.get("qwen4exp.nextn_predict_layers"); nm && nm->u > 0) {
+                if (const auto* bc = gguf.get("qwen4exp.block_count"); bc && bc->u > nm->u)
+                    mtp_start = (int64_t) (bc->u - nm->u);
+            }
             const auto* count = gguf.get("split.count");
             const auto* number = gguf.get("split.no");
             const auto* tensors = gguf.get("split.tensors.count");
@@ -432,11 +451,15 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     err = "native dense: overlapping payload " + tensor.name; return false;
                 }
                 // the uploads below read these: ask for them now so the reads overlap
-                if (eligible(tensor, include_ple_key) && !outside(tensor.name) &&
+                if ((mtp_start < 0 || tensor.name.rfind("blk.", 0) != 0 ||
+                     std::strtoll(tensor.name.c_str() + 4, nullptr, 10) < mtp_start) &&
+                    eligible(tensor, include_ple_key) && !outside(tensor.name) &&
                     strata::kernels::native_mmvq_supported(tensor.type))
                     strata::platform::advise_willneed(gguf.tensor_data(tensor), bytes);
             }
             for (const auto& tensor : gguf.tensors()) {
+                if (mtp_start >= 0 && tensor.name.rfind("blk.", 0) == 0 &&
+                    std::strtoll(tensor.name.c_str() + 4, nullptr, 10) >= mtp_start) continue;
                 if (!eligible(tensor, include_ple_key) || outside(tensor.name)) continue;
                 if (!in_range(tensor.name) && tensor.name.find("ple") == std::string::npos) continue;
                 if (!seen.insert(tensor.name).second) {
@@ -551,6 +574,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             }
             if (hc_q8_env())
                 for (const auto& tensor : gguf.tensors()) {
+                    if (mtp_start >= 0 && tensor.name.rfind("blk.", 0) == 0 &&
+                        std::strtoll(tensor.name.c_str() + 4, nullptr, 10) >= mtp_start) continue;
                     // S25: the F32 inject rows hold BF16-exact values: the read takes the pack's BF16 rows unless
                     // STRATA_HC_Q8_INJECT=1 asks for a Q8_0 copy
                     const bool f32_inject = hc_q8_inject_env() && tensor.type == 0 && tensor.name.ends_with("_inject.weight");
